@@ -92,7 +92,10 @@ two repository secrets exist (Settings → Secrets and variables → Actions):
 Without them the deploy job warns and skips, so a clone without credentials is
 still green. The job re-runs the build, deploys, then fetches
 `https://ssh.vaultless.dev/` and fails the run if the site is not answering with
-the app — a deploy that silently does nothing is worse than one that fails.
+the app — a deploy that silently does nothing is worse than one that fails. A
+403 there is treated as a warning, because Cloudflare's bot protection refuses
+datacenter addresses before the Worker runs, which is the edge talking rather
+than a bad deploy.
 
 ## Test it
 
