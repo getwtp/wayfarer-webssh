@@ -525,13 +525,20 @@ code {
 }
 
 #terminal {
+  position: relative;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   padding: 14px 14px 12px;
 }
 
+/* The terminal is positioned, not auto-sized: xterm measures its parent and
+   sets a pixel height, and a content-driven height lets it grow past the panel
+   where the overflow is hidden and nothing can scroll it back. */
 #terminal .xterm {
-  height: 100%;
+  position: absolute;
+  inset: 14px 14px 12px;
+  height: auto;
 }
 
 /* ---------------------------------------------------------------- footer */

@@ -157,6 +157,17 @@ await sleep(1200);
 screen = await readScreen();
 check("typing reaches the shell and comes back", screen.includes("hello"), JSON.stringify(screen));
 
+const layout = await evaluate(`(() => {
+  const pane = document.getElementById("terminal").getBoundingClientRect();
+  const drawn = document.querySelector(".xterm-screen").getBoundingClientRect();
+  return {
+    fits: drawn.bottom <= pane.bottom + 1 && drawn.right <= pane.right + 1,
+    bottom: Math.round(drawn.bottom),
+    paneBottom: Math.round(pane.bottom),
+  };
+})()`);
+check("the terminal is drawn inside its panel", layout.fits, `screen ends at ${layout.bottom}, panel at ${layout.paneBottom}`);
+
 if (process.argv.includes("--shot")) {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1100, height: 760, deviceScaleFactor: 1, mobile: false });
   await sleep(400);

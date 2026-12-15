@@ -214,8 +214,28 @@ async function start() {
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
+  // Handy from the console, and it is what the browser test reads scrollback from.
+  window.__term = term;
   term.open(ui.terminal);
-  fit.fit();
+  // Cell height is only known after the renderer has drawn once, so the first
+  // fit has to wait a frame; fonts landing later can change it again.
+  const fitNow = () => {
+    try {
+      fit.fit();
+    } catch {}
+    // The addon rounds to whole cells and can land a line past the panel, where
+    // the overflow is hidden and the last rows cannot be scrolled into view.
+    // Take a row back until the drawn screen is inside its box.
+    const box = ui.terminal.getBoundingClientRect();
+    for (let guard = 0; guard < 4; guard++) {
+      const screen = ui.terminal.querySelector(".xterm-screen");
+      if (!screen || term.rows <= 4) break;
+      if (screen.getBoundingClientRect().bottom <= box.bottom - 2) break;
+      term.resize(term.cols, term.rows - 1);
+    }
+  };
+  requestAnimationFrame(fitNow);
+  document.fonts?.ready.then(fitNow).catch(() => {});
   term.focus();
 
   await init();
@@ -288,10 +308,11 @@ async function start() {
 
   const observer = new ResizeObserver(() => {
     const { cols, rows } = term;
-    fit.fit();
+    fitNow();
     if (cols !== term.cols || rows !== term.rows) ssh.resize(term.cols, term.rows);
   });
   observer.observe(ui.terminal);
+  observer.observe(ui.terminal.parentElement);
 
   pump();
 
