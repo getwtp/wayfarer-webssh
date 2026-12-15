@@ -161,6 +161,11 @@ network they do not own.
 - The relay dials a fixed port list; anything else is `BLOCKED_BY_POLICY`.
 - A Worker gets one long-lived WebSocket per session, which is the shape Workers
   are worst at. It works, and it is not free.
+- **A host behind Cloudflare cannot be reached from the Worker.** `terminal.shop`
+  resolves into Cloudflare's own range and its SSH is fronted by the same edge, so
+  a Worker dialling it is refused with `Stream was cancelled` — the network will
+  not connect to itself. Everywhere else (a VPS relay, `local/dev.js`,
+  `wrangler dev` on a laptop) it works and the shop draws its TUI.
 
 ## License
 
