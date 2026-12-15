@@ -31,6 +31,13 @@ export default {
   },
 };
 
+async function asBytes(data) {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (typeof data?.arrayBuffer === "function") return new Uint8Array(await data.arrayBuffer());
+  return null;
+}
+
 function relay(request, env) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
@@ -52,12 +59,19 @@ function relay(request, env) {
     log: (event, detail) => console.log(event, JSON.stringify(detail)),
   });
 
+  // Workers hands binary frames over as Blobs, not ArrayBuffers, so every
+  // message is decoded into bytes before it reaches the relay. Messages are
+  // chained so a slow decode cannot reorder frames.
+  let queue = Promise.resolve();
   server.addEventListener("message", (event) => {
-    if (typeof event.data === "string") {
-      session.shutdown();
-      return;
-    }
-    session.accept(new Uint8Array(event.data));
+    queue = queue.then(async () => {
+      const bytes = await asBytes(event.data);
+      if (!bytes) {
+        session.shutdown();
+        return;
+      }
+      session.accept(bytes);
+    });
   });
   server.addEventListener("close", () => session.shutdown());
   server.addEventListener("error", () => session.shutdown());
