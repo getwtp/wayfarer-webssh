@@ -4,6 +4,10 @@ An SSH client that runs in a browser tab. Rust compiled to WASM, a Wayfarer
 transport stream instead of a socket, and a relay that lives on Cloudflare
 Workers.
 
+![the page, before a session](docs/landing.png)
+
+![terminal.shop through the browser client](docs/terminal-shop.png)
+
 ```
 browser tab                          Cloudflare Worker        your server
 ┌──────────────────────────┐         ┌──────────────────┐      ┌──────────┐
@@ -41,7 +45,7 @@ rather than half-supporting it.
 | Transport | `SSH-2.0`, `aes128-ctr`, `hmac-sha2-256`, no compression |
 | Key exchange | `curve25519-sha256` (and `@libssh.org`), one exchange per connection |
 | Host keys | `ssh-ed25519`, verified against the exchange hash, shown as `SHA256:` |
-| Auth | `password`, with `keyboard-interactive` as a fallback |
+| Auth | `none` probe first (so keyless apps work with no credentials), then `password`, then `keyboard-interactive` |
 | Connection | one `session` channel, `pty-req`, `shell`, `exec`, `window-change` |
 
 Not implemented, on purpose: public-key auth, agent forwarding, port forwarding,
@@ -52,6 +56,24 @@ The client has no socket, no clock and no platform: the host pushes transport
 bytes in with `feed`, pulls wire bytes out with `take_out`, and pulls terminal
 bytes out with `take_screen`. That is why the exact same code is the WASM module
 and the native test binary.
+
+## The page
+
+Two panels: what you are connecting to, and what the transport is doing. The right
+side reports the relay's address, the host key as `SHA256:`, bytes each way and the
+elapsed time — the numbers a `tcpdump` would give you, for a session that never
+leaves the tab.
+
+Three presets ship with it, checked against the live relay:
+
+| preset | what it is | credentials |
+|---|---|---|
+| Rebex test server | `test.rebex.net`, a public server run for exactly this | user `demo`, password `password` |
+| terminal.shop | a real storefront over SSH; arrow keys work | none |
+| your server | anything else on the port list | as you have them |
+
+`terminal.shop` sits behind Cloudflare, so the deployed Worker cannot dial it —
+see the limits below. Against `node local/dev.js` it works, keyboard and all.
 
 ## Run it
 

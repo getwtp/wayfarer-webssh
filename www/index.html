@@ -3,45 +3,136 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>wayfarer-webssh</title>
+    <title>wayfarer · webssh — a real SSH client in a tab</title>
+    <meta
+      name="description"
+      content="An SSH-2 client compiled to WebAssembly, carried over a Wayfarer transport stream. The relay forwards ciphertext and never holds a key."
+    />
     <link rel="stylesheet" href="./vendor/xterm.css" />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
+    <div class="grid" aria-hidden="true"></div>
+
     <main>
-      <header>
-        <h1>wayfarer<span>-webssh</span></h1>
-        <p class="status" id="status">idle</p>
+      <header class="head">
+        <div class="mark">
+          <span class="mark-name">wayfarer</span><span class="mark-tail">·webssh</span>
+        </div>
+        <div class="head-right">
+          <span class="badge" title="Wayfarer Transport Protocol, draft 01">WTP/1</span>
+          <span class="badge" title="SSH-2, curve25519, ed25519, aes128-ctr, hmac-sha2-256">SSH-2</span>
+          <a class="ghost-link" href="https://github.com/sectersion/wayfarer-webssh" target="_blank" rel="noreferrer">source ↗</a>
+        </div>
       </header>
 
-      <form id="connect">
-        <label>
-          <span>host</span>
-          <input id="host" name="host" value="127.0.0.1" autocomplete="off" spellcheck="false" />
-        </label>
-        <label>
-          <span>port</span>
-          <input id="port" name="port" value="22" inputmode="numeric" autocomplete="off" />
-        </label>
-        <label>
-          <span>user</span>
-          <input id="user" name="user" value="test" autocomplete="username" spellcheck="false" />
-        </label>
-        <label>
-          <span>password</span>
-          <input id="password" name="password" type="password" autocomplete="current-password" />
-        </label>
-        <button id="go" type="submit">connect</button>
-      </form>
+      <p class="pitch">
+        A real SSH client, compiled to WebAssembly and running in this tab.
+        <span class="pitch-dim">The relay dials your server and forwards ciphertext — it never sees a plaintext byte, and there is no session to steal from it.</span>
+      </p>
 
-      <section id="screen" hidden>
-        <div id="terminal"></div>
-        <footer>
-          <span id="fingerprint"></span>
-          <button id="disconnect" type="button">disconnect</button>
-        </footer>
-      </section>
+      <div class="layout">
+        <section class="panel connect-panel" aria-labelledby="connect-title">
+          <h2 id="connect-title">connect</h2>
+
+          <div class="presets" role="group" aria-label="known-good targets">
+            <button class="preset" type="button" data-host="test.rebex.net" data-port="22" data-user="demo" data-password="password" data-note="public, password auth">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Rebex test server</span>
+              <span class="preset-meta">test.rebex.net · demo/password</span>
+            </button>
+            <button class="preset" type="button" data-host="terminal.shop" data-port="22" data-user="guest" data-password="" data-note="a shop over SSH">
+              <span class="preset-dot"></span>
+              <span class="preset-name">terminal.shop</span>
+              <span class="preset-meta">terminal.shop · no password</span>
+            </button>
+            <button class="preset" type="button" data-custom="1">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Your server</span>
+              <span class="preset-meta">any host on port 22</span>
+            </button>
+          </div>
+
+          <form id="connect" autocomplete="off">
+            <div class="row">
+              <label class="field grow">
+                <span>host</span>
+                <input id="host" name="host" placeholder="example.com" spellcheck="false" />
+              </label>
+              <label class="field port">
+                <span>port</span>
+                <input id="port" name="port" value="22" inputmode="numeric" />
+              </label>
+            </div>
+
+            <div class="row">
+              <label class="field">
+                <span>user <em>optional</em></span>
+                <input id="user" name="user" placeholder="guest" spellcheck="false" autocapitalize="none" />
+              </label>
+              <label class="field">
+                <span>password <em>optional</em></span>
+                <input id="password" name="password" type="password" placeholder="none" autocomplete="current-password" />
+              </label>
+            </div>
+
+            <div class="actions">
+              <button id="go" type="submit"><span>connect</span><kbd>enter</kbd></button>
+              <button id="disconnect" type="button" class="secondary" disabled><span>disconnect</span><kbd>esc</kbd></button>
+            </div>
+          </form>
+
+          <dl class="facts">
+            <div>
+              <dt>relay</dt>
+              <dd id="stat-relay">—</dd>
+            </div>
+            <div>
+              <dt>host key</dt>
+              <dd id="fingerprint" class="mono">not seen yet</dd>
+            </div>
+            <div>
+              <dt>xfer</dt>
+              <dd><span id="bytes-up">0 B</span> ↑ · <span id="bytes-down">0 B</span> ↓ · <span id="elapsed">0.0s</span></dd>
+            </div>
+          </dl>
+
+          <p class="note" id="note" hidden></p>
+        </section>
+
+        <section class="panel term-panel" aria-labelledby="term-title">
+          <div class="term-head">
+            <h2 id="term-title">session</h2>
+            <span class="status" id="status" data-state="idle" aria-live="polite">idle</span>
+          </div>
+
+          <div class="empty" id="empty">
+            <ol class="steps">
+              <li>
+                <span class="step-n">01</span>
+                <span><b>Key exchange in the tab.</b> curve25519-sha256, ed25519 host key, aes128-ctr and hmac-sha2-256 — negotiated by the WASM client, not by the relay.</span>
+              </li>
+              <li>
+                <span class="step-n">02</span>
+                <span><b>The relay is a pipe.</b> One WebSocket carries one WTP stream; the Worker dials TCP and forwards bytes it cannot read.</span>
+              </li>
+              <li>
+                <span class="step-n">03</span>
+                <span><b>Pick something or type a host.</b> terminal.shop needs no password. Anything behind Cloudflare cannot be dialled from a Cloudflare Worker — use <code>node local/dev.js</code> for those.</span>
+              </li>
+            </ol>
+          </div>
+
+          <div id="terminal" hidden></div>
+        </section>
+      </div>
+
+      <footer class="foot">
+        <span>SSH-2 client in Rust → WASM · WTP draft 01 · relay as a Cloudflare Worker</span>
+        <span class="foot-right"><a href="https://github.com/sectersion/wayfarer" target="_blank" rel="noreferrer">wayfarer</a> · <abbr title="trust on first use: the fingerprint is shown, not yet pinned">TOFU</abbr></span>
+      </footer>
     </main>
+
     <script src="./vendor/xterm.js"></script>
     <script src="./vendor/addon-fit.js"></script>
     <script type="module" src="./app.js"></script>

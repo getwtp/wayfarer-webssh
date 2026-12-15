@@ -97,6 +97,8 @@ pub struct Session {
     exit_status: Option<i32>,
     close_reason: Option<String>,
     authenticated: bool,
+    tried_none: bool,
+    tried_password: bool,
     tried_keyboard_interactive: bool,
     shell_sent: bool,
 }
@@ -128,6 +130,8 @@ impl Session {
             exit_status: None,
             close_reason: None,
             authenticated: false,
+            tried_none: false,
+            tried_password: false,
             tried_keyboard_interactive: false,
             shell_sent: false,
         };
@@ -293,7 +297,7 @@ impl Session {
             MSG_NEWKEYS => self.on_newkeys(),
             MSG_SERVICE_ACCEPT if self.state == State::Service => {
                 self.state = State::Auth;
-                self.send_password();
+                self.probe_authentication();
                 Ok(())
             }
             MSG_USERAUTH_BANNER => {
@@ -490,7 +494,17 @@ impl Session {
         Ok(())
     }
 
+    /// `none` first, the way OpenSSH does it: it costs one round trip and it is
+    /// the only way to log in to the servers that accept no credentials at all.
+    fn probe_authentication(&mut self) {
+        self.tried_none = true;
+        let mut w = Writer::with_type(MSG_USERAUTH_REQUEST);
+        w.text(&self.cfg.user).text("ssh-connection").text("none");
+        self.send(w.into_bytes());
+    }
+
     fn send_password(&mut self) {
+        self.tried_password = true;
         let mut w = Writer::with_type(MSG_USERAUTH_REQUEST);
         w.text(&self.cfg.user)
             .text("ssh-connection")
@@ -504,6 +518,11 @@ impl Session {
         let mut r = Reader::new(payload);
         r.u8().ok();
         let methods = r.names()?;
+
+        if !self.tried_password && !self.cfg.password.is_empty() {
+            self.send_password();
+            return Ok(());
+        }
         if !self.tried_keyboard_interactive && methods.iter().any(|m| m == "keyboard-interactive") {
             self.tried_keyboard_interactive = true;
             let mut w = Writer::with_type(MSG_USERAUTH_REQUEST);

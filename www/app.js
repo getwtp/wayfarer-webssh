@@ -1,8 +1,9 @@
 // The glue: xterm on one side, the WASM SSH client on the other, and a WTP
-// stream from the tab to the relay in between.
+// stream to the relay in between.
 //
-// Nothing here knows what a packet is. It moves bytes three ways: keystrokes
-// into the client, wire bytes into the stream, terminal bytes onto the screen.
+// Nothing here parses a packet. It moves bytes three ways — keys into the
+// client, wire bytes into the stream, terminal bytes onto the screen — and
+// reports what the transport is doing.
 
 import init, { WebSsh } from "./pkg/webssh.js";
 import { WtpClient } from "./shared/client.js";
@@ -17,10 +18,16 @@ const ui = {
   user: document.getElementById("user"),
   password: document.getElementById("password"),
   go: document.getElementById("go"),
-  screen: document.getElementById("screen"),
+  disconnect: document.getElementById("disconnect"),
+  empty: document.getElementById("empty"),
   terminal: document.getElementById("terminal"),
   fingerprint: document.getElementById("fingerprint"),
-  disconnect: document.getElementById("disconnect"),
+  relay: document.getElementById("stat-relay"),
+  bytesUp: document.getElementById("bytes-up"),
+  bytesDown: document.getElementById("bytes-down"),
+  elapsed: document.getElementById("elapsed"),
+  note: document.getElementById("note"),
+  presets: [...document.querySelectorAll(".preset")],
 };
 
 const params = new URLSearchParams(location.search);
@@ -28,82 +35,229 @@ if (params.get("host")) ui.host.value = params.get("host");
 if (params.get("port")) ui.port.value = params.get("port");
 if (params.get("user")) ui.user.value = params.get("user");
 
-const config = await fetch("./config.json")
-  .then((response) => (response.ok ? response.json() : {}))
-  .catch(() => ({}));
+const config =
+  (await fetch("./config.json")
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null)) ?? {};
+
+const relayUrl =
+  config.relay ??
+  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/wtp`;
+
+ui.relay.textContent = relayUrl.replace(/^wss?:\/\//, "").split("/")[0];
+
+let live = null;
+
+/* ------------------------------------------------------------------ ui */
 
 function setStatus(text, state) {
   ui.status.textContent = text;
-  if (state) ui.status.dataset.state = state;
+  ui.status.dataset.state = state;
 }
+
+function setNote(text) {
+  ui.note.textContent = text ?? "";
+  ui.note.hidden = !text;
+}
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+const STATE_LABEL = {
+  banner: "banner",
+  kex: "key exchange",
+  service: "userauth",
+  auth: "userauth",
+  open: "open",
+  closed: "closed",
+};
+
+/** The relay's errors are accurate but terse; translate the ones we know. */
+function explain(reason) {
+  if (!reason) return null;
+  if (/Stream was cancelled|cancelled/i.test(reason)) {
+    return "The relay could not reach that host. A Cloudflare Worker cannot dial a host that is itself behind Cloudflare — run the page against a local relay for those.";
+  }
+  if (/BLOCKED_BY_POLICY|port/i.test(reason) && /reset/i.test(reason)) {
+    return "The relay refused that port. Its allow-list is set in wrangler.toml (ALLOWED_PORTS).";
+  }
+  if (/authentication failed/i.test(reason)) {
+    return "Authentication failed. This server may want a public key rather than a password.";
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------- presets */
+
+for (const preset of ui.presets) {
+  preset.addEventListener("click", () => {
+    for (const other of ui.presets) other.setAttribute("aria-pressed", "false");
+    preset.setAttribute("aria-pressed", "true");
+    if (preset.dataset.custom) {
+      ui.host.value = "";
+      ui.port.value = "22";
+      ui.user.value = "";
+      ui.password.value = "";
+      ui.host.focus();
+      return;
+    }
+    ui.host.value = preset.dataset.host;
+    ui.port.value = preset.dataset.port;
+    ui.user.value = preset.dataset.user;
+    ui.password.value = preset.dataset.password;
+    setNote(
+      preset.dataset.host === "terminal.shop"
+        ? "terminal.shop sits behind Cloudflare, so the deployed relay cannot dial it. `node local/dev.js` can."
+        : null,
+    );
+  });
+}
+
+/* ------------------------------------------------------------- session */
 
 ui.form.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (live) {
+    live.close();
+    return;
+  }
   start().catch((error) => {
-    setStatus(String(error?.message ?? error), "closed");
+    setStatus("failed", "closed");
+    setNote(String(error?.message ?? error));
     ui.go.disabled = false;
   });
 });
 
-let live = null;
+ui.disconnect.addEventListener("click", () => live?.close());
 
-ui.disconnect.addEventListener("click", () => {
-  live?.close();
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && live) {
+    event.preventDefault();
+    live.close();
+  }
 });
 
 async function start() {
-  ui.go.disabled = true;
-  setStatus("connecting to the relay", "working");
+  const host = ui.host.value.trim();
+  const port = Number(ui.port.value || 22);
+  const user = ui.user.value.trim();
+  if (!host) {
+    setNote("A host is required. Pick a demo above or type one.");
+    ui.host.focus();
+    return;
+  }
 
-  const relay =
-    config.relay ??
-    `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/wtp`;
-  const client = await WtpClient.connect(relay);
+  ui.go.disabled = true;
+  ui.disconnect.disabled = false;
+  document.querySelector(".actions").dataset.live = "true";
+  setNote(null);
+  setStatus("relay", "working");
+  ui.fingerprint.textContent = "not seen yet";
+  ui.bytesUp.textContent = "0 B";
+  ui.bytesDown.textContent = "0 B";
+  ui.elapsed.textContent = "0.0s";
+
+  let client;
+  let stream;
+  try {
+    client = await WtpClient.connect(relayUrl);
+  } catch (error) {
+    setStatus("relay unreachable", "closed");
+    setNote(explain(String(error?.message ?? error)) ?? String(error?.message ?? error));
+    ui.go.disabled = false;
+    ui.disconnect.disabled = true;
+    document.querySelector(".actions").dataset.live = "false";
+    return;
+  }
+
   setStatus("key exchange", "working");
+  stream = client.open(host, port);
+
+  ui.empty.hidden = true;
+  ui.terminal.hidden = false;
 
   const term = new Terminal({
-    fontFamily: getComputedStyle(document.documentElement).fontFamily,
+    fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"),
     fontSize: 13,
+    lineHeight: 1.25,
+    letterSpacing: 0,
     cursorBlink: true,
-    scrollback: 4000,
+    convertEol: false,
+    scrollback: 5000,
+    allowProposedApi: true,
     theme: {
-      background: "#151b23",
-      foreground: "#e7ecf3",
-      cursor: "#6ee7b7",
-      selectionBackground: "#2b3947",
+      background: "#0b1016",
+      foreground: "#e8eef7",
+      cursor: "#7ef0c6",
+      cursorAccent: "#0b1016",
+      selectionBackground: "rgba(126,240,198,0.22)",
+      black: "#0b1016",
+      red: "#ff8f7a",
+      green: "#7ef0c6",
+      yellow: "#e8d48b",
+      blue: "#8fb8ff",
+      magenta: "#c9a6ff",
+      cyan: "#7fd8e8",
+      white: "#e8eef7",
+      brightBlack: "#4c5b6d",
+      brightRed: "#ffb3a0",
+      brightGreen: "#9bf7d6",
+      brightYellow: "#f3e4b0",
+      brightBlue: "#b3ccff",
+      brightMagenta: "#dcc4ff",
+      brightCyan: "#a4e8f2",
+      brightWhite: "#ffffff",
     },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
-  ui.screen.hidden = false;
   term.open(ui.terminal);
   fit.fit();
   term.focus();
 
   await init();
 
-  const host = ui.host.value.trim();
-  const port = Number(ui.port.value || 22);
-  const stream = client.open(host, port);
+  const ssh = new WebSsh(user, ui.password.value, "xterm-256color", term.cols, term.rows, null);
 
-  const ssh = new WebSsh(
-    ui.user.value,
-    ui.password.value,
-    "xterm-256color",
-    term.cols,
-    term.rows,
-    null,
-  );
+  const started = Date.now();
+  let up = 0;
+  let down = 0;
+  const timer = setInterval(() => {
+    ui.elapsed.textContent = `${((Date.now() - started) / 1000).toFixed(1)}s`;
+  }, 100);
 
   const pump = () => {
     const out = ssh.take_out();
-    if (out.length) stream.send(out);
+    if (out.length) {
+      up += out.length;
+      ui.bytesUp.textContent = formatBytes(up);
+      stream.send(out);
+    }
     const screen = ssh.take_screen();
-    if (screen.length) term.write(screen);
+    if (screen.length) {
+      down += screen.length;
+      ui.bytesDown.textContent = formatBytes(down);
+      term.write(screen);
+    }
     const state = ssh.state();
-    setStatus(state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
+    setStatus(STATE_LABEL[state] ?? state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
     const fingerprint = ssh.fingerprint();
-    if (fingerprint && !ui.fingerprint.textContent) ui.fingerprint.textContent = fingerprint;
+    if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
+      ui.fingerprint.textContent = fingerprint;
+      ui.fingerprint.title = "trust on first use — compare this against the server's key";
+    }
+  };
+
+  const stop = (label, state) => {
+    clearInterval(timer);
+    setStatus(label, state);
+    ui.go.disabled = false;
+    ui.disconnect.disabled = true;
+    document.querySelector(".actions").dataset.live = "false";
+    live = null;
   };
 
   stream.ondata = (bytes) => {
@@ -113,14 +267,14 @@ async function start() {
   stream.onclose = () => {
     pump();
     const reason = ssh.close_reason();
-    if (reason) term.write(`\r\n\x1b[31m${reason}\x1b[0m\r\n`);
-    setStatus(reason ?? "closed", "closed");
-    ui.go.disabled = false;
+    if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+    stop(reason ?? "closed", "closed");
+    setNote(explain(reason));
   };
   stream.onerror = (code, reason) => {
-    term.write(`\r\n\x1b[31mrelay reset ${code}: ${reason}\x1b[0m\r\n`);
-    setStatus(`relay reset ${code}`, "closed");
-    ui.go.disabled = false;
+    term.write(`\r\n\x1b[38;5;209mrelay reset ${code}: ${reason}\x1b[0m\r\n`);
+    stop(`relay reset ${code}`, "closed");
+    setNote(explain(reason));
   };
 
   term.onData((data) => {
@@ -131,16 +285,29 @@ async function start() {
     ssh.resize(cols, rows);
     pump();
   });
-  new ResizeObserver(() => fit.fit()).observe(ui.terminal);
+
+  const observer = new ResizeObserver(() => {
+    const { cols, rows } = term;
+    fit.fit();
+    if (cols !== term.cols || rows !== term.rows) ssh.resize(term.cols, term.rows);
+  });
+  observer.observe(ui.terminal);
 
   pump();
 
   live = {
     close() {
+      observer.disconnect();
+      clearInterval(timer);
+      stream.onclose = null;
+      stream.onerror = null;
       stream.close();
       client.close();
-      setStatus("disconnected", "closed");
+      term.write("\r\n\x1b[2m[session closed]\x1b[0m\r\n");
+      setStatus("closed", "closed");
       ui.go.disabled = false;
+      ui.disconnect.disabled = true;
+      live = null;
     },
   };
 }

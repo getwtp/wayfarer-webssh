@@ -163,8 +163,9 @@ export class Stream {
     this.pending = [];
     this.queue = [];
     this._ondata = null;
-    this.onclose = null;
-    this.onerror = null;
+    this._onclose = null;
+    this._onerror = null;
+    this.terminal = null;
     this.closed = false;
   }
 
@@ -202,7 +203,7 @@ export class Stream {
   }
 
   receive(bytes) {
-    if (this.closed) return;
+    if (this.closed || this.terminal) return;
     this.queue.push(bytes);
     this.deliver();
   }
@@ -214,6 +215,7 @@ export class Stream {
       this.consumed += bytes.length;
       this._ondata(bytes);
     }
+    this.flushTerminal();
     if (this.consumed >= this.window / 2) {
       this.client.sendFrame(FRAME.WINDOW, this.id, encodeWindow(this.consumed));
       this.consumed = 0;
@@ -221,15 +223,48 @@ export class Stream {
   }
 
   finish() {
-    if (this.closed) return;
-    this.closed = true;
-    this.onclose?.(0, "remote closed");
+    this.settle({ kind: "close" });
   }
 
   reset(code, reason) {
-    if (this.closed) return;
+    this.settle({ kind: "error", code, reason });
+  }
+
+  /**
+   * A stream can end before the page has attached its handlers — the relay's
+   * refusal lands in the same tick as the CONNECT. Keep the ending until there
+   * is somewhere to put it, or the reason is silently lost.
+   */
+  settle(ending) {
+    this.terminal = ending;
+    this.flushTerminal();
+  }
+
+  set onclose(fn) {
+    this._onclose = fn;
+    this.flushTerminal();
+  }
+
+  get onclose() {
+    return this._onclose;
+  }
+
+  set onerror(fn) {
+    this._onerror = fn;
+    this.flushTerminal();
+  }
+
+  get onerror() {
+    return this._onerror;
+  }
+
+  flushTerminal() {
+    if (!this.terminal || this.queue.length || !this._ondata) return;
+    const ending = this.terminal;
+    this.terminal = null;
     this.closed = true;
-    this.onerror?.(code, reason);
+    if (ending.kind === "close") this._onclose?.(0, "remote closed");
+    else this._onerror?.(ending.code, ending.reason);
   }
 
   close() {
