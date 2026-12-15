@@ -3,6 +3,14 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   rust:
@@ -38,3 +46,57 @@ jobs:
       - run: node test/interop.mjs
       - run: node test/e2e.mjs
       - run: node test/browser.mjs
+
+  deploy:
+    needs: [rust, stack]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://ssh.vaultless.dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: jetli/wasm-pack-action@v0.4.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+
+      # A fork or a repo without the token still goes green, with a warning
+      # instead of a red run every push.
+      - name: credentials
+        id: credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is missing; skipping the deploy"
+          fi
+
+      - name: deploy to ssh.vaultless.dev
+        if: steps.credentials.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      - name: smoke test
+        if: steps.credentials.outputs.ready == 'true'
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsS https://ssh.vaultless.dev/ | grep -q 'wayfarer-webssh'; then
+              echo "ssh.vaultless.dev is serving the app"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::ssh.vaultless.dev did not serve the app after the deploy"
+          exit 1

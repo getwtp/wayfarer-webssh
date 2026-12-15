@@ -3,9 +3,16 @@ name = "wayfarer-webssh"
 main = "worker/src/index.js"
 compatibility_date = "2026-12-01"
 
+# ssh.vaultless.dev is a Worker custom domain: Cloudflare creates the record and
+# certificate when this deploys, as long as the zone is in the same account.
+routes = [{ pattern = "ssh.vaultless.dev", custom_domain = true }]
+
 [assets]
 directory = "./www"
 binding = "ASSETS"
+
+[observability]
+enabled = true
 
 [vars]
 # Ports the relay will dial. 22 is the product; the harness adds 2222.

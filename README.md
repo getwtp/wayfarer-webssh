@@ -74,8 +74,25 @@ Deploy is one command, because there is no bundler and no server:
 node build.mjs && npx wrangler deploy
 ```
 
-`wrangler.toml` serves `www/` as static assets and routes `/wtp` to the Worker.
+`wrangler.toml` serves `www/` as static assets, routes `/wtp` to the Worker, and
+claims `ssh.vaultless.dev` as a custom domain — Cloudflare creates the DNS record
+and certificate on the first deploy as long as the zone is in the same account.
 Set `ALLOWED_PORTS` there; it defaults to `22`.
+
+### Continuous deploy
+
+Every push to `main` runs the whole suite and then deploys, but only when these
+two repository secrets exist (Settings → Secrets and variables → Actions):
+
+| secret | needs |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Account · Workers Scripts · Edit, Zone · Workers Routes · Edit, Zone · Zone · Read, Account · Account Settings · Read |
+| `CLOUDFLARE_ACCOUNT_ID` | the account that owns `vaultless.dev` |
+
+Without them the deploy job warns and skips, so a clone without credentials is
+still green. The job re-runs the build, deploys, then fetches
+`https://ssh.vaultless.dev/` and fails the run if the site is not answering with
+the app — a deploy that silently does nothing is worse than one that fails.
 
 ## Test it
 
