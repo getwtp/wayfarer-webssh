@@ -1,0 +1,159 @@
+:root {
+  --ink: #e7ecf3;
+  --dim: #8b98ab;
+  --paper: #0d1117;
+  --panel: #151b23;
+  --line: #222c37;
+  --accent: #6ee7b7;
+  --warn: #f0a0a0;
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--paper);
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  padding: 2rem 1rem;
+}
+
+main {
+  width: min(960px, 100%);
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+h1 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  margin: 0;
+}
+
+h1 span {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.status {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--dim);
+}
+
+.status[data-state="open"] {
+  color: var(--accent);
+}
+
+.status[data-state="closed"] {
+  color: var(--warn);
+}
+
+#connect {
+  display: grid;
+  grid-template-columns: 2fr 0.7fr 1.2fr 1.4fr auto;
+  gap: 0.6rem;
+  align-items: end;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.9rem;
+}
+
+label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.7rem;
+  color: var(--dim);
+  text-transform: lowercase;
+}
+
+input {
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0.45rem 0.55rem;
+  min-width: 0;
+}
+
+input:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+
+button {
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--paper);
+  background: var(--accent);
+  border: 0;
+  border-radius: 5px;
+  padding: 0.5rem 0.9rem;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#screen {
+  margin-top: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel);
+}
+
+#terminal {
+  height: min(62vh, 560px);
+  padding: 0.5rem;
+}
+
+footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  border-top: 1px solid var(--line);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.72rem;
+  color: var(--dim);
+}
+
+footer button {
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  font-size: 0.72rem;
+  padding: 0.3rem 0.6rem;
+}
+
+footer button:hover {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+@media (max-width: 720px) {
+  #connect {
+    grid-template-columns: 1fr 1fr;
+  }
+  #connect button {
+    grid-column: 1 / -1;
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+rust/target/
+www/pkg/
+www/vendor/
+www/shared/
+www/config.json
+.wrangler/
+test/pkg-node/

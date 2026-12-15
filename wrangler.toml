@@ -1,0 +1,12 @@
+# The whole stack: the Worker is the server, `www/` is the site.
+name = "wayfarer-webssh"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./www"
+binding = "ASSETS"
+
+[vars]
+# Ports the relay will dial. 22 is the product; the harness adds 2222.
+ALLOWED_PORTS = "22"

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>wayfarer-webssh</title>
+    <link rel="stylesheet" href="./vendor/xterm.css" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>wayfarer<span>-webssh</span></h1>
+        <p class="status" id="status">idle</p>
+      </header>
+
+      <form id="connect">
+        <label>
+          <span>host</span>
+          <input id="host" name="host" value="127.0.0.1" autocomplete="off" spellcheck="false" />
+        </label>
+        <label>
+          <span>port</span>
+          <input id="port" name="port" value="22" inputmode="numeric" autocomplete="off" />
+        </label>
+        <label>
+          <span>user</span>
+          <input id="user" name="user" value="test" autocomplete="username" spellcheck="false" />
+        </label>
+        <label>
+          <span>password</span>
+          <input id="password" name="password" type="password" autocomplete="current-password" />
+        </label>
+        <button id="go" type="submit">connect</button>
+      </form>
+
+      <section id="screen" hidden>
+        <div id="terminal"></div>
+        <footer>
+          <span id="fingerprint"></span>
+          <button id="disconnect" type="button">disconnect</button>
+        </footer>
+      </section>
+    </main>
+    <script src="./vendor/xterm.js"></script>
+    <script src="./vendor/addon-fit.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

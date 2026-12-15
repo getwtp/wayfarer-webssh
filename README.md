@@ -1,0 +1,131 @@
+# wayfarer-webssh
+
+An SSH client that runs in a browser tab. Rust compiled to WASM, a Wayfarer
+transport stream instead of a socket, and a relay that lives on Cloudflare
+Workers.
+
+```
+browser tab                          Cloudflare Worker        your server
+┌──────────────────────────┐         ┌──────────────────┐      ┌──────────┐
+│ xterm  ←  wasm SSH client│         │  WTP relay       │      │  sshd    │
+│            ↓ waf socket  │  WSS    │  dial, forward,  │ TCP  │  :22     │
+│        WTP client (JS)   │ ──────► │  meter, block    │ ───► │          │
+└──────────────────────────┘         └──────────────────┘      └──────────┘
+```
+
+The relay never sees plaintext, because SSH encrypts end to end before the bytes
+ever reach it. That is the difference between this and every WebSSH you have used:
+there is no server in the middle holding your session, no private key uploaded
+anywhere, and nothing to steal from the relay but a pair of sockets.
+
+## What runs where
+
+| Piece | Path | Language | Job |
+|---|---|---|---|
+| SSH client | `rust/` | Rust → WASM | version exchange, key exchange, auth, one session channel, terminal bytes |
+| transport client | `shared/client.js` | JS | one WebSocket, WTP framing, windows |
+| relay | `worker/src/` | JS on Workers | `CONNECT` → `cloudflare:sockets`, bytes both ways, policy |
+| site | `www/` | HTML/JS | form, xterm, glue between the two |
+| dev host | `local/dev.js` | Node | the same relay core with `node:net`, for local runs |
+
+`shared/` and `worker/` are the same code in development and production: the only
+thing that changes is who dials TCP.
+
+## The SSH client
+
+It implements the parts of SSH-2 a terminal actually needs, and refuses the rest
+rather than half-supporting it.
+
+| Area | Implemented |
+|---|---|
+| Transport | `SSH-2.0`, `aes128-ctr`, `hmac-sha2-256`, no compression |
+| Key exchange | `curve25519-sha256` (and `@libssh.org`), one exchange per connection |
+| Host keys | `ssh-ed25519`, verified against the exchange hash, shown as `SHA256:` |
+| Auth | `password`, with `keyboard-interactive` as a fallback |
+| Connection | one `session` channel, `pty-req`, `shell`, `exec`, `window-change` |
+
+Not implemented, on purpose: public-key auth, agent forwarding, port forwarding,
+X11, rekeying, compression, `ssh-rsa` host keys. Each is a small addition; none
+is needed to open a shell. Public-key auth is the first one worth doing.
+
+The client has no socket, no clock and no platform: the host pushes transport
+bytes in with `feed`, pulls wire bytes out with `take_out`, and pulls terminal
+bytes out with `take_screen`. That is why the exact same code is the WASM module
+and the native test binary.
+
+## Run it
+
+```sh
+npm install
+node build.mjs                       # wasm-pack, then copy shared/ and xterm into www/
+
+# local, with a real SSH server on libssh2
+node test/ssh-server.mjs 2222 &
+node local/dev.js --ssh 127.0.0.1:2222 --allow-ports 2222
+# open http://127.0.0.1:8090/?host=127.0.0.1&port=2222&user=test
+
+# or with the Worker runtime
+npx wrangler dev
+```
+
+Deploy is one command, because there is no bundler and no server:
+
+```sh
+node build.mjs && npx wrangler deploy
+```
+
+`wrangler.toml` serves `www/` as static assets and routes `/wtp` to the Worker.
+Set `ALLOWED_PORTS` there; it defaults to `22`.
+
+## Test it
+
+```sh
+cd rust && cargo test && cargo clippy --all-targets   # 18 unit tests
+node test/interop.mjs     # the client against libssh2, natively
+node test/e2e.mjs         # WASM client -> WTP -> relay -> TCP -> libssh2
+node test/browser.mjs     # headless Chrome: the page, the handshake, typing
+```
+
+`interop` proves the wire. `e2e` proves the stack with the DOM removed.
+`browser` proves the thing a person actually does — it fills the form, waits for
+the prompt, types, and reads the echo back off the xterm screen.
+
+The server in all three is libssh2 (through `ssh2`), not our code, so agreement
+means agreement on the wire.
+
+## Design notes
+
+**Why WTP instead of a plain WebSocket.** The app needs one byte stream and no
+multiplexing, so WTP is slightly more protocol than a terminal requires. It is
+here because the same relay serves the proxy: one server behaviour, one framing,
+one set of golden vectors, and an app that arrives as proof rather than as a
+special case.
+
+**Why the client is in WASM at all.** Because an SSH implementation that runs
+as a normal program is the point. `cargo build --target wasm32-unknown-unknown`
+takes the same crate that `cargo test` exercises over a real `TcpStream`.
+
+**Why the relay cannot read your session.** SSH negotiates its own ciphers and
+MACs above the transport. The Worker forwards ciphertext and has no key material.
+Compare a WebSSH proxy, which terminates SSH on the server and therefore holds
+your password.
+
+**Host keys are trust-on-first-use.** The client computes the `SHA256:`
+fingerprint and displays it; it does not yet pin. Pinning is a one-line addition
+(`expected_fingerprint` in `Config`) and should ship before anyone uses this on a
+network they do not own.
+
+## Limits that are real
+
+- One channel, one session. No port forwarding, no `scp`/`sftp`.
+- Password only. No keys yet, and therefore no passphrase or agent story.
+- No rekeying: the connection is good for the life of one session.
+- The relay dials a fixed port list; anything else is `BLOCKED_BY_POLICY`.
+- A Worker gets one long-lived WebSocket per session, which is the shape Workers
+  are worst at. It works, and it is not free.
+
+## License
+
+AGPL-3.0-only. The WTP framing in `shared/wtp.js` follows
+[draft 01](https://github.com/sectersion/wayfarer/blob/main/docs/protocol/draft-01.md)
+of the Wayfarer Transport Protocol.

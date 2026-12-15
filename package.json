@@ -1,0 +1,19 @@
+{
+  "name": "wayfarer-webssh",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs && node local/dev.js",
+    "deploy": "node build.mjs && wrangler deploy",
+    "test": "node test/interop.mjs && node test/e2e.mjs",
+    "test:wasm": "node test/wasm-build.mjs"
+  },
+  "devDependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "ssh2": "^1.17.0",
+    "ws": "^8.18.0"
+  }
+}
