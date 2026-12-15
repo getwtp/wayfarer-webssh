@@ -93,6 +93,24 @@ the prompt, types, and reads the echo back off the xterm screen.
 The server in all three is libssh2 (through `ssh2`), not our code, so agreement
 means agreement on the wire.
 
+`node test/public.mjs` is the same walk against a server nobody here controls.
+It defaults to `test.rebex.net` (user `demo`, password `password`), which exists
+to be dialled by test clients, and takes `--host/--port/--user/--password/--exec`
+for anything else:
+
+```sh
+node test/public.mjs                                         # full login, `pwd` -> /
+node test/public.mjs --host github.com --user git --password x --exec true
+                                                             # handshake only: publickey required
+```
+
+Against `github.com` and `ssh.github.com:443` the client completes the version
+exchange, the key exchange and host key verification — the fingerprint it reports
+is GitHub's published `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU` — and
+then stops, because the server accepts only `publickey`. That is the honest state
+of the client: it can log in with a password, and most public endpoints are
+key-only.
+
 ## Design notes
 
 **Why WTP instead of a plain WebSocket.** The app needs one byte stream and no
