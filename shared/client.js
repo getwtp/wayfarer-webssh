@@ -41,7 +41,10 @@ export class WtpClient {
 
   start() {
     this.ready = new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.url, "wayfarer-transport");
+      // No subprotocol: the preface (WFAR/1) is the identification, and
+      // Cloudflare's WebSocket API cannot select one, which a browser treats as
+      // a failed connection when one was requested.
+      const ws = new WebSocket(this.url);
       ws.binaryType = "arraybuffer";
       this.ws = ws;
 
