@@ -6,3 +6,4 @@ www/shared/
 www/config.json
 .wrangler/
 test/pkg-node/
+www/wtp.wasm

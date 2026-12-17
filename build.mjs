@@ -13,6 +13,9 @@ const vendor = join(www, "vendor");
 
 const step = (text) => console.log(`\x1b[2m→\x1b[0m ${text}`);
 
+step("wasm: the pinned WTP core, the page's transport");
+execFileSync(process.execPath, [join(root, "fetch-wtp.mjs")], { stdio: "inherit" });
+
 step("wasm: wasm-pack build --target web");
 execFileSync(
   "wasm-pack",

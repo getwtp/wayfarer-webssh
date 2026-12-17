@@ -6,7 +6,7 @@
 // reports what the transport is doing.
 
 import init, { WebSsh } from "./pkg/webssh.js";
-import { WtpClient } from "./shared/client.js";
+import { RelaySession } from "./shared/host/wtp.js";
 
 const encoder = new TextEncoder();
 
@@ -26,6 +26,8 @@ const ui = {
   bytesUp: document.getElementById("bytes-up"),
   bytesDown: document.getElementById("bytes-down"),
   elapsed: document.getElementById("elapsed"),
+  carrier: document.getElementById("stat-carrier"),
+  resumed: document.getElementById("stat-resumed"),
   note: document.getElementById("note"),
   presets: [...document.querySelectorAll(".preset")],
 };
@@ -116,6 +118,9 @@ for (const preset of ui.presets) {
   });
 }
 
+/** The module has run: the form's listener is attached, config is read. */
+window.__appReady = true;
+
 /* ------------------------------------------------------------- session */
 
 ui.form.addEventListener("submit", (event) => {
@@ -160,10 +165,13 @@ async function start() {
   ui.bytesDown.textContent = "0 B";
   ui.elapsed.textContent = "0.0s";
 
-  let client;
+  let client = new RelaySession(relayUrl, "./wtp.wasm", { resume: true });
   let stream;
+  client.onphase = (phase) => {
+    if (phase === "carrier-lost") recover();
+  };
   try {
-    client = await WtpClient.connect(relayUrl);
+    await client.ready();
   } catch (error) {
     setStatus("relay unreachable", "closed");
     setNote(explain(String(error?.message ?? error)) ?? String(error?.message ?? error));
@@ -172,6 +180,9 @@ async function start() {
     document.querySelector(".actions").dataset.live = "false";
     return;
   }
+
+  ui.carrier.textContent = client.canResume() ? "carrier 0 · resumable" : "carrier 0 · no resumption";
+  ui.resumed.textContent = "none yet";
 
   setStatus("key exchange", "working");
   stream = client.open(host, port);
@@ -249,21 +260,41 @@ async function start() {
     ui.elapsed.textContent = `${((Date.now() - started) / 1000).toFixed(1)}s`;
   }, 100);
 
+  /** Where the session is, for the page and for a test reading it back. */
+  const state = {
+    carrier: 0,
+    resume: null,
+    /** Chunks of terminal output, for the test that hashes what streamed. */
+    tap: null,
+  };
+  window.__session = state;
+  window.__setTap = (fn) => {
+    state.tap = fn;
+  };
+
+  let writing = Promise.resolve();
+  const send = (bytes) => {
+    writing = writing.then(() => client.write(stream, bytes)).catch((error) => sessionFailed("write", error));
+  };
+
   const pump = () => {
     const out = ssh.take_out();
     if (out.length) {
       up += out.length;
       ui.bytesUp.textContent = formatBytes(up);
-      stream.send(out);
+      send(out);
     }
     const screen = ssh.take_screen();
     if (screen.length) {
       down += screen.length;
       ui.bytesDown.textContent = formatBytes(down);
+      state.tap?.(screen);
       term.write(screen);
     }
-    const state = ssh.state();
-    setStatus(STATE_LABEL[state] ?? state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
+    const phase = ssh.state();
+    if (client.phase !== "carrier-lost" && client.phase !== "attaching" && client.phase !== "awaiting-resumed") {
+      setStatus(STATE_LABEL[phase] ?? phase, phase === "open" ? "open" : phase === "closed" ? "closed" : "working");
+    }
     const fingerprint = ssh.fingerprint();
     if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
       ui.fingerprint.textContent = fingerprint;
@@ -271,30 +302,94 @@ async function start() {
     }
   };
 
-  const stop = (label, state) => {
+  const stop = (label, labelState) => {
     clearInterval(timer);
-    setStatus(label, state);
+    setStatus(label, labelState);
     ui.go.disabled = false;
     ui.disconnect.disabled = true;
     document.querySelector(".actions").dataset.live = "false";
     live = null;
   };
 
-  stream.ondata = (bytes) => {
-    ssh.feed(bytes);
-    pump();
+  /** A failure is a named phase, not a dead tab: the terminal keeps its text. */
+  const sessionFailed = (phase, error) => {
+    const message = String(error?.message ?? error);
+    term.write(`\r\n\x1b[38;5;209m${phase}: ${message}\x1b[0m\r\n`);
+    stop(`${phase} failed`, "closed");
+    setNote(explain(message) ?? `${phase}: ${message}`);
+    state.failure = { phase, message };
   };
-  stream.onclose = () => {
-    pump();
-    const reason = ssh.close_reason();
-    if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
-    stop(reason ?? "closed", "closed");
-    setNote(explain(reason));
-  };
-  stream.onerror = (code, reason) => {
-    term.write(`\r\n\x1b[38;5;209mrelay reset ${code}: ${reason}\x1b[0m\r\n`);
-    stop(`relay reset ${code}`, "closed");
-    setNote(explain(reason));
+
+  // The bytes the shell produces, read off the stream until it ends. A resume
+  // moves the stream to a new carrier; this loop never notices, which is the
+  // point — the SSH client keeps its half of the session and the offsets are
+  // the core's to keep.
+  const reading = (async () => {
+    for (;;) {
+      let bytes;
+      try {
+        bytes = await client.read(stream);
+      } catch (error) {
+        if (client.closed || /closed/.test(String(error?.message))) return;
+        if (client.phase === "carrier-lost" || client.phase === "attaching") continue;
+        sessionFailed("read", error);
+        return;
+      }
+      if (bytes.length === 0) {
+        pump();
+        const reason = ssh.close_reason();
+        if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+        stop(reason ?? "closed", "closed");
+        return;
+      }
+      ssh.feed(bytes);
+      pump();
+    }
+  })();
+
+  /**
+   * The carrier under the tab is gone. The host attaches a new one with the
+   * session's token and the core sends `RESUME`; nothing in the SSH client is
+   * involved, and nothing on the page asks for a credential again.
+   */
+  let recovering = null;
+  const recover = () => {
+    if (recovering) return recovering;
+    const at = performance.now();
+    setStatus("carrier lost — reattaching", "working");
+    state.carrierLostAt = Date.now();
+    recovering = (async () => {
+      try {
+        const carrier = await client.reattach({ resume: true });
+        // §7.1: nothing is opened on it before `RESUMED`, and the page says so
+        // rather than showing a stream it cannot use yet.
+        setStatus("waiting for RESUMED", "working");
+        for (let i = 0; i < 2000 && client.awaitingResumed(carrier); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        const answer = client.resumed.get(carrier);
+        const entry = answer?.streams.find((s) => s.stream === stream);
+        const ms = Math.round(performance.now() - at);
+        state.carrier = carrier;
+        state.resume = { carrier, ms, streams: answer?.streams ?? [], entry };
+        ui.carrier.textContent = `carrier ${carrier} · resumed in ${ms} ms`;
+        ui.resumed.textContent = entry
+          ? `at ${entry.sent} B sent · ${entry.recv} B received` +
+            (entry.finSent ? " · FIN" : "") +
+            (entry.reset ? ` · reset ${entry.code}` : "")
+          : "not retained by the relay";
+        term.write(
+          `\r\n\x1b[2m[carrier ${carrier} resumed ${entry ? `at byte ${entry.sent}` : "with no retained stream"}` +
+            ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
+        );
+        pump();
+      } catch (error) {
+        sessionFailed("reattach", error);
+      } finally {
+        recovering = null;
+      }
+    })();
+    return recovering;
   };
 
   term.onData((data) => {
@@ -320,15 +415,11 @@ async function start() {
     close() {
       observer.disconnect();
       clearInterval(timer);
-      stream.onclose = null;
-      stream.onerror = null;
-      stream.close();
-      client.close();
+      state.tap = null;
+      client.closeStream(stream);
       term.write("\r\n\x1b[2m[session closed]\x1b[0m\r\n");
-      setStatus("closed", "closed");
-      ui.go.disabled = false;
-      ui.disconnect.disabled = true;
-      live = null;
+      stop("closed", "closed");
     },
+    reading,
   };
 }

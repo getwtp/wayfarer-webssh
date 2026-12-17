@@ -4,6 +4,8 @@
 // It is deliberately not our code. The point of the interop test is that a
 // second implementation agrees with us about the wire.
 
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import ssh2 from "ssh2";
 
@@ -12,10 +14,12 @@ const { Server, utils } = ssh2;
 export const USER = "test";
 export const PASSWORD = "secret";
 
-export function startServer({ port = 2222, host = "127.0.0.1" } = {}) {
+export function startServer({ port = 2222, host = "127.0.0.1", files = null, pace = 6 } = {}) {
   const { private: hostKey } = utils.generateKeyPairSync("ed25519");
 
+  let serial = 0;
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
+    serial += 1;
     client.on("authentication", (ctx) => {
       const ok =
         ctx.method === "password" &&
@@ -59,15 +63,85 @@ export function startServer({ port = 2222, host = "127.0.0.1" } = {}) {
 
         session.on("shell", (acceptShell) => {
           const stream = acceptShell();
-          stream.write("welcome to wayfarer-webssh\r\nready$ ");
-          stream.on("data", (data) => {
-            const text = data.toString();
-            if (text.includes("exit")) {
+          if (!files) {
+            stream.write("welcome to wayfarer-webssh\r\nready$ ");
+            stream.on("data", (data) => {
+              const text = data.toString();
+              if (text.includes("exit")) {
+                stream.exit(0);
+                stream.end();
+                return;
+              }
+              stream.write(text.replace(/\r/g, "\r\n"));
+            });
+            return;
+          }
+          const vars = {};
+          const prompt = () => stream.write(`session-${serial}$ `);
+          stream.write("welcome to wayfarer-webssh\r\n");
+          prompt();
+
+          // A command set big enough to prove a session continued: variables
+          // that outlive a carrier, a command whose output streams for long
+          // enough to be interrupted mid-flight, and the server's own hash of
+          // the same file, so the client's hash has something to agree with.
+          const explain = (word) => word.replace(/\$(\w+)/g, (_, name) => vars[name] ?? "");
+
+          const run = async (line) => {
+            if (line.startsWith("exit")) {
               stream.exit(0);
               stream.end();
               return;
             }
-            stream.write(text.replace(/\r/g, "\r\n"));
+            const set = line.match(/^(\w+)=(.*)$/);
+            if (set) {
+              vars[set[1]] = set[2];
+              prompt();
+              return;
+            }
+            if (line.startsWith("echo ")) {
+              stream.write(`${explain(line.slice(5))}\r\n`);
+              prompt();
+              return;
+            }
+            const b64 = line.match(/^base64 (\S+)$/);
+            if (b64) {
+              const bytes = await readFile(`${files}/${b64[1]}`);
+              const text = bytes.toString("base64");
+              stream.write("__B64__\r\n");
+              for (let at = 0; at < text.length; at += 8 * 1024) {
+                stream.write(text.slice(at, at + 8 * 1024));
+                await new Promise((resolve) => setTimeout(resolve, pace));
+              }
+              stream.write("\r\n__END__\r\n");
+              prompt();
+              return;
+            }
+            const sum = line.match(/^sha256sum (\S+)$/);
+            if (sum) {
+              const bytes = await readFile(`${files}/${sum[1]}`);
+              stream.write(`${createHash("sha256").update(bytes).digest("hex")}  ${sum[1]}\r\n`);
+              prompt();
+              return;
+            }
+            stream.write(`${line}\r\n`);
+            prompt();
+          };
+
+          let line = "";
+          stream.on("data", (data) => {
+            for (const ch of data.toString()) {
+              if (ch === "\r" || ch === "\n") {
+                if (!line) continue;
+                const command = line;
+                line = "";
+                run(command).catch((error) => stream.write(`error: ${error.message}\r\n`));
+              } else if (ch === "\x7f") {
+                line = line.slice(0, -1);
+              } else {
+                line += ch;
+              }
+            }
           });
         });
       });
