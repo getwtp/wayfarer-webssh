@@ -1,4 +1,4 @@
-// Vendored from getwtp/wayfarer browser/transport.js at 4f4de5563ab6134feeadff978903b87e02356605.
+// Vendored from getwtp/wayfarer browser/transport.js at c31633162817f7d8cc492bb6fdf84dc4484c6458.
 // The host half of WTP is the proxy's own; this app carries it rather than
 // reimplementing it, and keeps the copy in step with the tree it came from.
 // Which carrier the browser path speaks, behind one interface.

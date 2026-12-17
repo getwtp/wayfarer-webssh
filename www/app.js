@@ -167,12 +167,35 @@ async function start() {
 
   let client = new RelaySession(relayUrl, "./wtp.wasm", { resume: true });
   let stream;
+
+  /**
+   * What the page knows about the session, for the panels and for a test that
+   * reads it back. Created before the first carrier, so a session that never
+   * opens still leaves a record of why: a failure is a named phase whether it
+   * happened on the wire, at the attach, or before either.
+   */
+  const state = {
+    carrier: 0,
+    resume: null,
+    failure: null,
+    /** Chunks of terminal output, for the test that hashes what streamed. */
+    tap: null,
+  };
+  window.__session = state;
+  window.__setTap = (fn) => {
+    state.tap = fn;
+  };
+  const failed = (phase, error) => {
+    state.failure = { phase, message: String(error?.message ?? error) };
+  };
+
   client.onphase = (phase) => {
     if (phase === "carrier-lost") recover();
   };
   try {
     await client.ready();
   } catch (error) {
+    failed(error?.phase ?? "handshake", error);
     setStatus("relay unreachable", "closed");
     setNote(explain(String(error?.message ?? error)) ?? String(error?.message ?? error));
     ui.go.disabled = false;
@@ -260,18 +283,6 @@ async function start() {
     ui.elapsed.textContent = `${((Date.now() - started) / 1000).toFixed(1)}s`;
   }, 100);
 
-  /** Where the session is, for the page and for a test reading it back. */
-  const state = {
-    carrier: 0,
-    resume: null,
-    /** Chunks of terminal output, for the test that hashes what streamed. */
-    tap: null,
-  };
-  window.__session = state;
-  window.__setTap = (fn) => {
-    state.tap = fn;
-  };
-
   let writing = Promise.resolve();
   const send = (bytes) => {
     writing = writing.then(() => client.write(stream, bytes)).catch((error) => sessionFailed("write", error));
@@ -317,35 +328,8 @@ async function start() {
     term.write(`\r\n\x1b[38;5;209m${phase}: ${message}\x1b[0m\r\n`);
     stop(`${phase} failed`, "closed");
     setNote(explain(message) ?? `${phase}: ${message}`);
-    state.failure = { phase, message };
+    failed(phase, message);
   };
-
-  // The bytes the shell produces, read off the stream until it ends. A resume
-  // moves the stream to a new carrier; this loop never notices, which is the
-  // point — the SSH client keeps its half of the session and the offsets are
-  // the core's to keep.
-  const reading = (async () => {
-    for (;;) {
-      let bytes;
-      try {
-        bytes = await client.read(stream);
-      } catch (error) {
-        if (client.closed || /closed/.test(String(error?.message))) return;
-        if (client.phase === "carrier-lost" || client.phase === "attaching") continue;
-        sessionFailed("read", error);
-        return;
-      }
-      if (bytes.length === 0) {
-        pump();
-        const reason = ssh.close_reason();
-        if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
-        stop(reason ?? "closed", "closed");
-        return;
-      }
-      ssh.feed(bytes);
-      pump();
-    }
-  })();
 
   /**
    * The carrier under the tab is gone. The host attaches a new one with the
@@ -369,28 +353,86 @@ async function start() {
         }
         const answer = client.resumed.get(carrier);
         const entry = answer?.streams.find((s) => s.stream === stream);
+        // §7.4: a stream the relay did not retain is one it no longer has, and
+        // saying nothing about it is the whole message. So a carrier that came
+        // back without this stream in its `RESUMED` is not a resume, and the
+        // page names that instead of writing terminal text into a dead stream.
+        if (!entry) {
+          const why = answer
+            ? "the relay's RESUMED did not name this session's stream — nothing was retained for it"
+            : "the relay answered no RESUMED for this session";
+          const lost = new Error(why);
+          lost.phase = "resume";
+          throw lost;
+        }
         const ms = Math.round(performance.now() - at);
         state.carrier = carrier;
-        state.resume = { carrier, ms, streams: answer?.streams ?? [], entry };
+        state.resume = { carrier, ms, streams: answer.streams, entry };
         ui.carrier.textContent = `carrier ${carrier} · resumed in ${ms} ms`;
-        ui.resumed.textContent = entry
-          ? `at ${entry.sent} B sent · ${entry.recv} B received` +
-            (entry.finSent ? " · FIN" : "") +
-            (entry.reset ? ` · reset ${entry.code}` : "")
-          : "not retained by the relay";
+        ui.resumed.textContent =
+          `at ${entry.sent} B sent · ${entry.recv} B received` +
+          (entry.finSent ? " · FIN" : "") +
+          (entry.reset ? ` · reset ${entry.code}` : "");
         term.write(
-          `\r\n\x1b[2m[carrier ${carrier} resumed ${entry ? `at byte ${entry.sent}` : "with no retained stream"}` +
+          `\r\n\x1b[2m[carrier ${carrier} resumed at byte ${entry.sent}` +
             ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
         );
         pump();
       } catch (error) {
-        sessionFailed("reattach", error);
+        sessionFailed(error?.phase ?? "reattach", error);
       } finally {
         recovering = null;
       }
     })();
     return recovering;
   };
+
+  // The bytes the shell produces, read off the stream until it ends. A resume
+  // moves the stream to a new carrier; this loop never notices, which is the
+  // point — the SSH client keeps its half of the session and the offsets are
+  // the core's to keep.
+  const reading = (async () => {
+    for (;;) {
+      let bytes;
+      try {
+        bytes = await client.read(stream);
+      } catch (error) {
+        if (client.closed) {
+          sessionFailed("wire", client.error ?? new Error("the session closed"));
+          return;
+        }
+        // The relay did not keep this stream: `RESUMED` did not name it, or the
+        // core closed it with a code. That is the session's end, said out loud.
+        if (client.closedStreams.has(stream)) {
+          sessionFailed("stream", client.streamError(stream));
+          return;
+        }
+        // A read that fails while a carrier is missing is a read that has to
+        // wait for the one that replaces it — not one to retry, which would spin
+        // this loop with nothing between the attempts.
+        if (client.phase === "carrier-lost" || client.phase === "attaching" || client.phase === "awaiting-resumed") {
+          try {
+            await recover();
+          } catch (failed) {
+            sessionFailed("reattach", failed);
+            return;
+          }
+          continue;
+        }
+        sessionFailed("read", error);
+        return;
+      }
+      if (bytes.length === 0) {
+        pump();
+        const reason = ssh.close_reason();
+        if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+        stop(reason ?? "closed", "closed");
+        return;
+      }
+      ssh.feed(bytes);
+      pump();
+    }
+  })();
 
   term.onData((data) => {
     ssh.input(encoder.encode(data));

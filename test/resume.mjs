@@ -206,7 +206,14 @@ async function session() {
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`chrome never answered ${method} (20 s): the tab is gone`));
+      }, 20_000);
+      pending.set(id, {
+        resolve: (value) => (clearTimeout(timer), resolve(value)),
+        reject: (error) => (clearTimeout(timer), reject(error)),
+      });
       ws.send(JSON.stringify({ id, method, params }));
     });
   return { send, close: () => ws.close() };
@@ -244,13 +251,31 @@ const evaluate = async (cdp, expression) => {
   return result.value;
 };
 
+/** The terminal's whole buffer, scrollback included. */
+const readBuffer = (cdp) =>
+  evaluate(
+    cdp,
+    `(() => {
+      const term = window.__term;
+      let text = "";
+      for (let i = 0; i < term.buffer.active.length; i++) {
+        const line = term.buffer.active.getLine(i);
+        if (line) text += line.translateToString(true) + "\\n";
+      }
+      return text;
+    })()`,
+  );
+
 const readScreen = (cdp) =>
   evaluate(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').replace(/\\u00a0/g, ' ')");
 
 async function typeText(cdp, text) {
+  // `Input.insertText` does not reach xterm's input handler in current headless
+  // Chrome: a `char` key event does, and that is the same path a person's keys
+  // take.
   for (const char of text) {
-    await cdp.send("Input.insertText", { text: char }).catch(() => {});
-    await sleep(8);
+    await cdp.send("Input.dispatchKeyEvent", { type: "char", text: char }).catch(() => {});
+    await sleep(12);
   }
 }
 
@@ -263,7 +288,10 @@ async function until(cdp, expression, ms, what) {
       const status = await evaluate(cdp, "document.getElementById('status').textContent").catch(() => "?");
       const note = await evaluate(cdp, "document.getElementById('note').textContent").catch(() => "?");
       const failure = await evaluate(cdp, "JSON.stringify(window.__session?.failure ?? null)").catch(() => "?");
-      throw new Error(`timed out waiting for ${what} (status: ${status}, note: ${note}, failure: ${failure})`);
+      const screen = (await readScreen(cdp).catch(() => "")).replace(/\s+$/, "").slice(-600);
+      throw new Error(
+        `timed out waiting for ${what} (status: ${status}, note: ${note}, failure: ${failure})\n       screen: ${JSON.stringify(screen)}`,
+      );
     }
     await sleep(50);
   }
@@ -304,21 +332,37 @@ async function throughAResume(cdp) {
   const link = await startLink(relay.port);
   const dev = await openPage(cdp, link.url);
   try {
-    const prompt = REBEX ? "rebex" : "session-1$";
+    // The test server numbers each connection it accepts, and puts that number
+    // in the prompt: `session-3$` is the third SSH connection this server has
+    // ever had. A client that reconnected to survive the seam would show a new
+    // number, so the prompt is the server's own witness that the session is the
+    // same one — not the page's.
     if (REBEX) {
       await until(cdp, "document.getElementById('status').textContent === 'open'", DEADLINE_MS, "an open SSH session");
     } else {
-      await until(cdp, `(document.querySelector('.xterm-rows')?.innerText ?? '').includes(${JSON.stringify(prompt)})`, DEADLINE_MS, "the shell prompt");
+      await until(cdp, "/(session-\\d+\\$)/.test(document.querySelector('.xterm-rows')?.innerText ?? '')", DEADLINE_MS, "the shell prompt");
     }
 
     const fingerprinted = await evaluate(cdp, "document.getElementById('fingerprint').textContent");
     check("the SSH handshake completes in the page", !!fingerprinted && fingerprinted.startsWith("SHA256:"), `fingerprint: ${fingerprinted}`);
 
     // A shell variable outlives the seam only if the SSH connection did.
+    let serial = null;
     if (!REBEX) {
+      serial = await evaluate(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').match(/session-(\\d+)\\$/)?.[1]");
+      check("the shell names the connection it is on", /^\d+$/.test(serial ?? ""), `serial: ${serial}`);
       await typeText(cdp, "GREETING=hello-after-resume\r");
-      await until(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').includes('session-1$')", 5000, "the prompt after the assignment");
+      await until(cdp, `(document.querySelector('.xterm-rows')?.innerText ?? '').includes('session-${serial}$')`, 5000, "the prompt after the assignment");
+      // A line the server prints, so the buffer holds something a fresh
+      // terminal could not: xterm does not echo what is typed into it.
+      await typeText(cdp, "echo above-the-seam\r");
+      await until(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').includes('above-the-seam')", 5000, "the marker line");
     }
+
+    // The scrollback the terminal holds before the seam. A megabyte of base64
+    // pushes the first lines past its 5,000-line limit, so what these lines were
+    // is read here and compared with the buffer after the resume.
+    const beforeSeam = REBEX ? "" : await readBuffer(cdp);
 
     // Everything the terminal is given, from now on, for the byte proof.
     await evaluate(
@@ -339,9 +383,11 @@ async function throughAResume(cdp) {
     let dropped = false;
     let before = 0;
     if (!REBEX) {
-      // The drop lands while the command is streaming: wait for real base64
-      // output, then take the link away.
+      // The drop lands while the command is streaming, and deep enough into it
+      // that the seam has to move real bytes: the link goes away once a quarter
+      // of the file's base64 has reached the terminal.
       await until(cdp, "window.__tapText.includes('__B64__')", DEADLINE_MS, "the base64 stream to start");
+      await until(cdp, `window.__tapText.length > ${Math.floor(SIZE * 1.37 * 0.25)}`, DEADLINE_MS, "a quarter of the file to have streamed");
       before = await evaluate(cdp, "window.__tapText.length");
       link.drop();
       dropped = true;
@@ -368,6 +414,18 @@ async function throughAResume(cdp) {
     );
     check("the recovery attached a new carrier through the link", resume.carrier > 0 && link.accepted >= 2, `carrier ${resume.carrier}, ${link.accepted} connections`);
 
+    // Read right after the seam: the buffer still holds the lines from before
+    // it, and 5,000 lines of scrollback do not survive a megabyte of base64, so
+    // this is the last moment the seam and its predecessor are both in view.
+    const scrollback = await readBuffer(cdp);
+    check(
+      "one terminal, one buffer: the prompt it had before the seam and the line it printed after",
+      /resumed at byte \d+/.test(scrollback) &&
+        beforeSeam.includes("above-the-seam") &&
+        /session-\d+\$/.test(beforeSeam),
+      `before: ${JSON.stringify(beforeSeam.slice(-120))} after: ${JSON.stringify(scrollback.slice(-160))}`,
+    );
+
     if (!REBEX) {
       await until(cdp, "window.__tapText.includes('__END__')", DEADLINE_MS, "the base64 stream to finish");
 
@@ -385,21 +443,21 @@ async function throughAResume(cdp) {
       await typeText(cdp, "echo $GREETING\r");
       await until(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').includes('hello-after-resume')", 8000, "the variable set before the seam");
       check("the same shell answers after the seam", (await readScreen(cdp)).includes("hello-after-resume"));
-    }
 
-    const scrollback = await evaluate(
-      cdp,
-      `(() => {
-        const term = window.__term;
-        let text = "";
-        for (let i = 0; i < term.buffer.active.length; i++) {
-          const line = term.buffer.active.getLine(i);
-          if (line) text += line.translateToString(true) + "\\n";
-        }
-        return text;
-      })()`,
-    );
-    check("the terminal's scrollback is the same session", /welcome to wayfarer-webssh/.test(scrollback), JSON.stringify(scrollback.slice(0, 200)));
+      // The server's own count of the connections it has accepted: if the page
+      // had reconnected, the prompt after the answer would be `session-N+1`.
+      const tail = await readScreen(cdp);
+      check(
+        "the prompt after the seam is the same SSH connection the server issued",
+        tail.includes(`session-${serial}$`) && !tail.includes(`session-${Number(serial) + 1}$`),
+        `expected session-${serial}$, saw ${JSON.stringify(tail.slice(-160))}`,
+      );
+      check(
+        "the resumed offset is at or past what the terminal had already shown",
+        !!entry && entry.sent > 0 && entry.sent >= before,
+        `relay sent ${entry?.sent} B of stream, terminal had ${before} chars`,
+      );
+    }
 
     return {
       resume,
@@ -421,7 +479,7 @@ async function throughADowngrade(cdp) {
   const link = await startLink(relay.port);
   const dev = await openPage(cdp, link.url);
   try {
-    await until(cdp, `(document.querySelector('.xterm-rows')?.innerText ?? '').includes('session-1$')`, DEADLINE_MS, "the shell prompt");
+    await until(cdp, "/(session-\\d+\\$)/.test(document.querySelector('.xterm-rows')?.innerText ?? '')", DEADLINE_MS, "the shell prompt");
     const canResume = await evaluate(cdp, "document.getElementById('stat-carrier').textContent");
     check("a relay without stream-resume is named as such on the page", /no resumption/.test(canResume), canResume);
 
@@ -472,16 +530,29 @@ async function throughAHostileHello(cdp) {
   await new Promise((resolve) => sockets.once("listening", resolve));
   const port = sockets.address().port;
   sockets.on("connection", (ws) => {
+    // A relay answers with its preface and then a frame, so the stub does too:
+    // without the preface the core answers a version error before it parses
+    // anything, and the frame under test never runs.
+    const preface = Uint8Array.of(0x57, 0x46, 0x41, 0x52, 0x2f, 0x31, 0x0d, 0x0a); // "WFAR/1\r\n"
     ws.on("message", () => {
-      // 32 bytes: type HELLO | flags 0 | stream 0 | len 28 | a payload whose
-      // caps length says 255 with four bytes behind it. The shape the parser
-      // in v1.10.0 wraps an offset on.
+      // 32 bytes: type HELLO | flags 0 | stream 0 | len 28, then a payload that
+      // is well-formed up to its caps count and says `u32::MAX` there. On wasm32
+      // `28 + u32::MAX` wraps to 27, which passed the v1.10.0 bound check and
+      // sliced `&payload[28..27]` — the parser bug v1.10.1 fixed (translator#51).
       const payload = new Uint8Array(28);
-      payload[0] = 2; // version 2
+      const view = new DataView(payload.buffer);
+      view.setUint16(0, 2, true); // version 2
       payload[2] = 0; // no session id
-      payload[3] = 0; // no token
-      payload[23] = 0xff; // caps length, far past the payload
-      ws.send(Uint8Array.from([0x01, 0, 0, 28, ...payload]), { binary: true });
+      view.setUint16(3, 0, true); // no auth token
+      view.setUint32(5, 256, true); // max_streams
+      view.setUint32(9, 262_144, true); // init_stream_window
+      view.setUint32(13, 8_388_608, true); // init_session_window
+      view.setUint32(17, 65_536, true); // max_frame
+      view.setUint16(21, 0, true); // max_datagram
+      // Every field a client checks is sane; the caps count at offset 23 is the
+      // one lie: `u32::MAX`, five varint bytes, and nothing behind it.
+      payload.set([0xff, 0xff, 0xff, 0xff, 0x0f], 23);
+      ws.send(Uint8Array.from([...preface, 0x01, 0, 0, 28, ...payload]), { binary: true });
     });
   });
   const dev = await openPage(cdp, `ws://127.0.0.1:${port}/`);
@@ -493,6 +564,16 @@ async function throughAHostileHello(cdp) {
       "the page to report the malformed HELLO",
     );
     check("a malformed HELLO is refused, not trusted", !!failed, "the page never reported a failure");
+    // Refused *by the core*, with a WTP code — not a trap the host happened to
+    // catch. A `RuntimeError` here would mean the module died and only the glue
+    // kept the page alive.
+    const why = await evaluate(cdp, "JSON.stringify(window.__session?.failure ?? null)");
+    console.log(`     hostile: ${why}`);
+    check(
+      "the core answered with a WTP code rather than trapping",
+      /waf_on_bytes: -\d+/.test(why) && !/RuntimeError|unreachable|memory access/i.test(why),
+      why,
+    );
     const alive = await evaluate(cdp, "!!document.getElementById('connect') && typeof window.__session === 'object'");
     check("the page survives the hostile HELLO", alive, "the page's DOM is gone");
     const status = await evaluate(cdp, "document.getElementById('status').textContent");
@@ -516,13 +597,34 @@ try {
 
   console.log(`resume: ${chromePath.split(/[\\/]/).pop()} against ${HOST}:${SSH_PORT} via posthouse`);
 
-  const gate = await throughAResume(cdp);
-  console.log(
-    `     resumed at ${gate.resume.entry?.sent} B, carrier ${gate.resume.carrier}, ` +
-      `${gate.resume.ms} ms, ${gate.bytes ? `${gate.bytes} B sha256 ${gate.hash}` : "public server leg"}`,
-  );
-
-  await throughADowngrade(cdp);
+  const cases = [
+    ["gate", () => throughAResume(cdp)],
+    ["downgrade", () => throughADowngrade(cdp)],
+    ["hostile", () => throughAHostileHello(cdp)],
+  ];
+  const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length);
+  // `--rebex` is the public server leg: a live session across a dropped carrier,
+  // with no file to read there. The byte proof is the local case's.
+  for (const [name, run] of cases) {
+    if (only && only !== name) continue;
+    if (name === "gate" && REBEX) {
+      const gate = await run();
+      console.log(
+        `     resumed at ${gate.resume.entry?.sent} B, carrier ${gate.resume.carrier}, ` +
+          `${gate.resume.ms} ms, ${gate.bytes ? `${gate.bytes} B sha256 ${gate.hash}` : "public server leg"}`,
+      );
+      continue;
+    }
+    if (REBEX) continue;
+    console.log(`case: ${name}`);
+    const result = await run();
+    if (name === "gate") {
+      console.log(
+        `     resumed at ${result.resume.entry?.sent} B, carrier ${result.resume.carrier}, ` +
+          `${result.resume.ms} ms, ${result.bytes} B sha256 ${result.hash}`,
+      );
+    }
+  }
 
   if (cmdlineHas("--rebex")) console.log("     (the public server leg is the interactive claim; the byte proof is local)");
 } finally {

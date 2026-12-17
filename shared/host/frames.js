@@ -1,4 +1,4 @@
-// Vendored from getwtp/wayfarer browser/frames.js at 4f4de5563ab6134feeadff978903b87e02356605.
+// Vendored from getwtp/wayfarer browser/frames.js at c31633162817f7d8cc492bb6fdf84dc4484c6458.
 // The host half of WTP is the proxy's own; this app carries it rather than
 // reimplementing it, and keeps the copy in step with the tree it came from.
 // The two pieces of the wire a carrier has to read for itself: the frame header
@@ -169,9 +169,9 @@ export function readResumed(frame, at = 0) {
       stream: stream.value,
       recv: recv.value,
       sent: sent.value,
-      finReceived: (payload[sent.next] & 0x01) === 1,
-      finSent: (payload[sent.next] & 0x02) === 1,
-      reset: (payload[sent.next] & 0x04) === 1,
+      finReceived: (payload[sent.next] & 0x01) !== 0,
+      finSent: (payload[sent.next] & 0x02) !== 0,
+      reset: (payload[sent.next] & 0x04) !== 0,
       code: payload[sent.next + 1] | (payload[sent.next + 2] << 8),
     });
     cursor = sent.next + 3;
