@@ -28,6 +28,20 @@ jobs:
       - run: cargo fmt --check
         working-directory: rust
 
+  # The shipped artifact is wasm32, where a usize is 32 bits wide. A packet
+  # length the peer chooses wraps there and no test on a 64-bit host can see it,
+  # so the frame arithmetic is also tested where the width is the real one.
+  rust-32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib libc6-dev-i386
+      - run: cargo test --target i686-unknown-linux-gnu
+        working-directory: rust
+
   stack:
     runs-on: ubuntu-latest
     steps:
@@ -50,6 +64,7 @@ jobs:
       - run: node test/interop.mjs
       - run: node test/e2e.mjs
       - run: node test/browser.mjs
+      - run: node test/hostile.mjs
 
   # The carrier-drop gate. It needs a relay that keeps a session, so posthouse is
   # built from the tag the test names, and the wtp.wasm the page loads is the

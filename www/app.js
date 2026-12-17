@@ -73,6 +73,7 @@ const STATE_LABEL = {
   kex: "key exchange",
   service: "userauth",
   auth: "userauth",
+  opening: "opening the channel",
   open: "open",
   closed: "closed",
 };
@@ -88,6 +89,15 @@ function explain(reason) {
   }
   if (/authentication failed/i.test(reason)) {
     return "Authentication failed. This server may want a public key rather than a password.";
+  }
+  // The client refuses a message that arrives before the phase it belongs to.
+  // That is a server that is not speaking SSH, or one trying to make the client
+  // authenticate with no keys agreed — either way the client stopped first.
+  if (/not legal|before the keys|unencrypted|before any key exchange/i.test(reason)) {
+    return "The server sent an SSH message before the phase it belongs to, so the client refused it rather than carry on over a channel with no keys. Nothing was sent.";
+  }
+  if (/packet length overflowed/i.test(reason)) {
+    return "The server sent a frame whose length field is impossible, so the client stopped rather than guess at what it meant.";
   }
   return null;
 }
@@ -295,33 +305,51 @@ async function start() {
     ui.elapsed.textContent = `${((Date.now() - started) / 1000).toFixed(1)}s`;
   }, 100);
 
+  // Non-null once the page has said why the session ended, so the reason is
+  // written once whoever notices first: the client, the stream, or a trap.
+  let reported = null;
+
   let writing = Promise.resolve();
   const send = (bytes) => {
     writing = writing.then(() => client.write(stream, bytes)).catch((error) => sessionFailed("write", error));
   };
 
   const pump = () => {
-    const out = ssh.take_out();
-    if (out.length) {
-      up += out.length;
-      ui.bytesUp.textContent = formatBytes(up);
-      send(out);
-    }
-    const screen = ssh.take_screen();
-    if (screen.length) {
-      down += screen.length;
-      ui.bytesDown.textContent = formatBytes(down);
-      state.tap?.(screen);
-      term.write(screen);
-    }
-    const phase = ssh.state();
-    if (client.phase !== "carrier-lost" && client.phase !== "attaching" && client.phase !== "awaiting-resumed") {
-      setStatus(STATE_LABEL[phase] ?? phase, phase === "open" ? "open" : phase === "closed" ? "closed" : "working");
-    }
-    const fingerprint = ssh.fingerprint();
-    if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
-      ui.fingerprint.textContent = fingerprint;
-      ui.fingerprint.title = "trust on first use — compare this against the server's key";
+    if (reported !== null) return;
+    try {
+      const out = ssh.take_out();
+      if (out.length) {
+        up += out.length;
+        ui.bytesUp.textContent = formatBytes(up);
+        send(out);
+      }
+      const screen = ssh.take_screen();
+      if (screen.length) {
+        down += screen.length;
+        ui.bytesDown.textContent = formatBytes(down);
+        state.tap?.(screen);
+        term.write(screen);
+      }
+      const phase = ssh.state();
+      // A carrier the host is reattaching under is the page's step, not the SSH
+      // client's: the client is exactly where it was, and saying "key exchange"
+      // over a live session would be a lie about what is happening.
+      if (client.phase !== "carrier-lost" && client.phase !== "attaching" && client.phase !== "awaiting-resumed") {
+        setStatus(STATE_LABEL[phase] ?? phase, phase === "open" ? "open" : phase === "closed" ? "closed" : "working");
+      }
+      const fingerprint = ssh.fingerprint();
+      if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
+        ui.fingerprint.textContent = fingerprint;
+        ui.fingerprint.title = "trust on first use — compare this against the server's key";
+      }
+      // The client closes itself when the server breaks the protocol. Saying so
+      // where the user is looking is the whole point: a session the page calls
+      // open while nothing below it is authenticated is the failure to avoid.
+      if (phase === "closed") close(ssh.close_reason());
+    } catch (error) {
+      // A trap in the WASM module leaves every later call throwing. Without
+      // this the terminal freezes and the status keeps its last reading.
+      refuse(`the client stopped: ${error?.message ?? error}`);
     }
   };
 
@@ -334,76 +362,32 @@ async function start() {
     live = null;
   };
 
-  /** A failure is a named phase, not a dead tab: the terminal keeps its text. */
-  const sessionFailed = (phase, error) => {
-    const message = String(error?.message ?? error);
-    term.write(`\r\n\x1b[38;5;209m${phase}: ${message}\x1b[0m\r\n`);
-    stop(`${phase} failed`, "closed");
-    setNote(explain(message) ?? `${phase}: ${message}`);
-    failed(phase, message);
+  /** One reason, once, in the terminal and in the note under it. */
+  const refuse = (reason) => {
+    if (reported !== null) return;
+    reported = reason;
+    term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+    stop(reason, "closed");
+    setNote(explain(reason));
   };
 
-  /**
-   * The carrier under the tab is gone. The host attaches a new one with the
-   * session's token and the core sends `RESUME`; nothing in the SSH client is
-   * involved, and nothing on the page asks for a credential again.
-   */
-  let recovering = null;
-  const recover = () => {
-    if (recovering) return recovering;
-    const at = performance.now();
-    setStatus("carrier lost — reattaching", "working");
-    state.carrierLostAt = Date.now();
-    recovering = (async () => {
-      try {
-        const carrier = await client.reattach({ resume: true });
-        // §7.1: nothing is opened on it before `RESUMED`, and the page says so
-        // rather than showing a stream it cannot use yet.
-        setStatus("waiting for RESUMED", "working");
-        for (let i = 0; i < 2000 && client.awaitingResumed(carrier); i++) {
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-        const answer = client.resumed.get(carrier);
-        const entry = answer?.streams.find((s) => s.stream === stream);
-        // §7.4: a stream the relay did not retain is one it no longer has, and
-        // saying nothing about it is the whole message. So a carrier that came
-        // back without this stream in its `RESUMED` is not a resume, and the
-        // page names that instead of writing terminal text into a dead stream.
-        if (!entry) {
-          const why = answer
-            ? "the relay's RESUMED did not name this session's stream — nothing was retained for it"
-            : "the relay answered no RESUMED for this session";
-          const lost = new Error(why);
-          lost.phase = "resume";
-          throw lost;
-        }
-        const ms = Math.round(performance.now() - at);
-        state.carrier = carrier;
-        state.resume = { carrier, ms, streams: answer.streams, entry };
-        ui.carrier.textContent = `carrier ${carrier} · resumed in ${ms} ms`;
-        ui.resumed.textContent =
-          `at ${entry.sent} B sent · ${entry.recv} B received` +
-          (entry.finSent ? " · FIN" : "") +
-          (entry.reset ? ` · reset ${entry.code}` : "");
-        term.write(
-          `\r\n\x1b[2m[carrier ${carrier} resumed at byte ${entry.sent}` +
-            ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
-          // Captured with the write, because the base64 that follows scrolls
-          // this line out of a 5,000-line buffer in well under a second. What
-          // is in the buffer here — the prompt from before the seam and the
-          // resumed offset together — is the one-terminal claim, as rendered.
-          () => {
-            state.seam = { carrier, sent: entry.sent, text: bufferText() };
-          },
-        );
-        pump();
-      } catch (error) {
-        sessionFailed(error?.phase ?? "reattach", error);
-      } finally {
-        recovering = null;
-      }
-    })();
-    return recovering;
+  /** The session ended: with a reason when there is one, quietly otherwise. */
+  const close = (reason) => {
+    if (reported !== null) return;
+    if (reason) {
+      refuse(reason);
+      return;
+    }
+    reported = "";
+    stop("closed", "closed");
+  };
+
+  /** A failure is a named phase, not a dead tab: the terminal keeps its text,
+   * and the record a test reads says which step failed. */
+  const sessionFailed = (phase, error) => {
+    const message = String(error?.message ?? error);
+    failed(phase, error);
+    refuse(message);
   };
 
   // The bytes the shell produces, read off the stream until it ends. A resume

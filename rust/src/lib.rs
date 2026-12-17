@@ -16,7 +16,7 @@ pub use session::{Config, Session, State, CLIENT_VERSION};
 mod facade {
     use wasm_bindgen::prelude::*;
 
-    use crate::session::{Config, Session, State};
+    use crate::session::{Config, Session};
 
     /// What the JS glue drives. Every method is non-blocking; the host pumps bytes.
     #[wasm_bindgen]
@@ -70,17 +70,9 @@ mod facade {
             self.session.resize(cols, rows);
         }
 
-        /// `banner`, `kex`, `service`, `auth`, `open` or `closed`.
+        /// `banner`, `kex`, `service`, `auth`, `opening`, `open` or `closed`.
         pub fn state(&self) -> String {
-            match self.session.state() {
-                State::Banner => "banner",
-                State::Kex => "kex",
-                State::Service => "service",
-                State::Auth => "auth",
-                State::Open => "open",
-                State::Closed => "closed",
-            }
-            .to_string()
+            self.session.state().id().to_string()
         }
 
         /// `SHA256:…` of the host key, once the exchange has verified it.
