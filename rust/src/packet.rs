@@ -11,6 +11,8 @@ use ctr::Ctr128BE;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
+use crate::wire::fits;
+
 type AesCtr = Ctr128BE<Aes128>;
 type HmacSha256 = Hmac<Sha256>;
 
@@ -18,6 +20,11 @@ pub const BLOCK: usize = 16;
 pub const MAC_LEN: usize = 32;
 
 const UNENCRYPTED_BLOCK: usize = 8;
+
+/// The four-byte length field every packet starts with.
+const HEADER: usize = 4;
+/// The largest frame this client accepts, header included.
+const MAX_PACKET: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketError {
@@ -133,12 +140,16 @@ impl Direction {
             return Ok(None);
         }
         let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let total = 4 + length;
-        if length < 5 || total > 256 * 1024 {
+        // The frame is `HEADER + length` bytes and the peer chose `length`. It
+        // is bounded against the fixed maximum before the sum is formed, so the
+        // sum cannot wrap where `usize` is 32 bits — where `4 + 0xfffffffc` is
+        // zero and a wrapped total passes both checks below.
+        if length < 5 || !fits(MAX_PACKET, HEADER, length) {
             return Err(PacketError::Overflow);
         }
+        let total = HEADER + length;
         let mac_len = self.mac_len();
-        if buf.len() < total + mac_len {
+        if !fits(buf.len(), total, mac_len) {
             return Ok(None);
         }
 
@@ -257,6 +268,18 @@ mod tests {
         let last = buf.len() - 1;
         buf[last] ^= 1;
         assert_eq!(rx.open(&mut buf).unwrap_err(), PacketError::BadMac);
+    }
+
+    /// A length the peer chooses is added to the four header bytes before it is
+    /// bounded. Where `usize` is 32 bits — the shipped target — `4 + 0xfffffffc`
+    /// is zero, so the sum passes a length check it should fail and the payload
+    /// slice runs backwards. Same bytes, one error, on every target.
+    #[test]
+    fn a_length_that_would_wrap_is_refused() {
+        let mut rx = Direction::default();
+        let mut buf = 0xffff_fffc_u32.to_be_bytes().to_vec();
+        buf.extend_from_slice(&[0u8; 4]);
+        assert_eq!(rx.open(&mut buf).unwrap_err(), PacketError::Overflow);
     }
 
     #[test]

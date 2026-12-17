@@ -31,6 +31,29 @@ impl From<WireError> for String {
     }
 }
 
+/// Whether `len` bytes at `offset` are inside a buffer of `have` bytes.
+///
+/// The offset is checked first and the length compared against what is left, so
+/// a sum whose terms a peer chose is never formed: on a 32-bit target it wraps,
+/// and a wrapped sum passes a bound check it should fail. This is the same shape
+/// as `frame::fits` in getwtp/translator, which closed the identical class
+/// there.
+pub fn fits(have: usize, offset: usize, len: usize) -> bool {
+    offset <= have && len <= have - offset
+}
+
+/// `len` bytes at `offset`, advancing `offset` past them, or `None` when the
+/// buffer cannot hold that many.
+pub fn take<'a>(buf: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a [u8]> {
+    if !fits(buf.len(), *offset, len) {
+        return None;
+    }
+    let start = *offset;
+    let end = start + len;
+    *offset = end;
+    Some(&buf[start..end])
+}
+
 /// A cursor over one SSH message payload.
 pub struct Reader<'a> {
     buf: &'a [u8],
@@ -51,12 +74,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        if self.remaining() < n {
-            return Err(WireError::Underflow);
-        }
-        let out = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(out)
+        take(self.buf, &mut self.pos, n).ok_or(WireError::Underflow)
     }
 
     /// Fixed-width bytes with no length prefix, for fields the RFC sizes.
@@ -247,6 +265,16 @@ mod tests {
     fn reader_refuses_truncation() {
         let mut r = Reader::new(&[0, 0, 0, 4, 1, 2]);
         assert_eq!(r.string().unwrap_err(), WireError::Underflow);
+    }
+
+    #[test]
+    fn a_length_past_the_end_is_not_a_slice() {
+        let mut pos = 3;
+        assert!(take(b"abcd", &mut pos, 1).is_some());
+        assert!(take(b"abcd", &mut pos, usize::MAX).is_none());
+        assert_eq!(pos, 4, "a refused take does not move the cursor");
+        assert!(!fits(4, 5, 0));
+        assert!(!fits(0, 0, 4));
     }
 
     #[test]

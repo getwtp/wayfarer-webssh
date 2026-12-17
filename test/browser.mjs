@@ -3,6 +3,7 @@
 // drives DevTools over the WebSocket that Node already has.
 
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import { PASSWORD, USER, startServer } from "./ssh-server.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const SSH_PORT = 2226;
+const HOSTILE_PORT = 2227;
 const DEV_PORT = 8094;
 const CDP_PORT = 9333;
 
@@ -32,9 +34,55 @@ if (!chromePath) {
 }
 
 const sshServer = await startServer({ port: SSH_PORT });
+
+/** One SSH binary packet, unencrypted: length, padding length, payload, padding. */
+function packet(payload) {
+  const padding = 4;
+  const out = Buffer.alloc(5 + payload.length + padding);
+  out.writeUInt32BE(1 + payload.length + padding, 0);
+  out[4] = padding;
+  Buffer.from(payload).copy(out, 5);
+  out.fill(0xa5, 5 + payload.length);
+  return out;
+}
+
+function text(value) {
+  const bytes = Buffer.from(value, "utf8");
+  const out = Buffer.alloc(4 + bytes.length);
+  out.writeUInt32BE(bytes.length, 0);
+  bytes.copy(out, 4);
+  return out;
+}
+
+// A server that performs no key exchange and asks for a password. It is the
+// only way to see what the page shows when a peer it cannot trust asks for a
+// credential: 76 bytes, no KEXINIT, no host key, no keys.
+const HOSTILE_SCRIPT = Buffer.concat([
+  Buffer.from("SSH-2.0-Hostile\r\n", "utf8"),
+  packet([21]),
+  packet(Buffer.concat([Buffer.from([6]), text("ssh-userauth")])),
+  packet(Buffer.concat([Buffer.from([51]), text("password"), Buffer.from([0])])),
+]);
+
+const hostileSockets = new Set();
+const hostile = createServer((socket) => {
+  // It stays open, the way a server that believes it has a session would: the
+  // page's refusal is its own event, not the consequence of a socket closing.
+  hostileSockets.add(socket);
+  socket.on("error", () => {});
+  socket.on("close", () => hostileSockets.delete(socket));
+  socket.write(HOSTILE_SCRIPT);
+});
+await new Promise((resolve) => hostile.listen(HOSTILE_PORT, "127.0.0.1", resolve));
 const dev = spawn(
   process.execPath,
-  [join(root, "local", "dev.js"), "--port", String(DEV_PORT), "--allow-ports", String(SSH_PORT)],
+  [
+    join(root, "local", "dev.js"),
+    "--port",
+    String(DEV_PORT),
+    "--allow-ports",
+    `${SSH_PORT},${HOSTILE_PORT}`,
+  ],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
 );
 let relayLog = "";
@@ -168,6 +216,61 @@ const layout = await evaluate(`(() => {
 })()`);
 check("the terminal is drawn inside its panel", layout.fits, `screen ends at ${layout.bottom}, panel at ${layout.paneBottom}`);
 
+// ---------------------------------------------------------------------------
+// The same page, pointed at a server that never exchanges keys. The password it
+// was given must never reach it, and the page must say why it stopped.
+// ---------------------------------------------------------------------------
+
+console.log("browser: the same page against a server that performs no key exchange");
+
+const hostileUrl = `http://127.0.0.1:${DEV_PORT}/?host=127.0.0.1&port=${HOSTILE_PORT}&user=${USER}`;
+await cdp.send("Page.navigate", { url: hostileUrl });
+await sleep(1200);
+
+await evaluate(`
+  document.getElementById('password').value = ${JSON.stringify(PASSWORD)};
+  document.getElementById('connect').requestSubmit();
+  true;
+`);
+
+let hostileState = "";
+let hostileText = "";
+let hostileScreen = "";
+const hostileDeadline = Date.now() + 15_000;
+while (Date.now() < hostileDeadline) {
+  await sleep(250);
+  hostileScreen = await readScreen();
+  hostileText = await evaluate("document.getElementById('status').textContent");
+  hostileState = await evaluate("document.getElementById('status').dataset.state");
+  if (hostileState === "closed") break;
+}
+
+const note = await evaluate(`(() => {
+  const note = document.getElementById('note');
+  return { hidden: note.hidden, text: note.textContent };
+})()`);
+
+check(
+  "the page never calls the session open",
+  hostileState !== "open",
+  `the pill's state read ${JSON.stringify(hostileState)}`,
+);
+check(
+  "the page reports the refusal, not a session",
+  hostileState === "closed" && hostileText.includes("NEWKEYS"),
+  `the pill read ${JSON.stringify(hostileText)} in state ${JSON.stringify(hostileState)}`,
+);
+check(
+  "the terminal says which message was too early",
+  hostileScreen.includes("NEWKEYS"),
+  JSON.stringify(hostileScreen),
+);
+check(
+  "the note explains it in plain words",
+  !note.hidden && /refused/i.test(note.text),
+  JSON.stringify(note),
+);
+
 if (process.argv.includes("--shot")) {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1100, height: 760, deviceScaleFactor: 1, mobile: false });
   await sleep(400);
@@ -180,6 +283,8 @@ cdp.close();
 chrome.kill();
 dev.kill();
 sshServer.close();
+for (const socket of hostileSockets) socket.destroy();
+hostile.close();
 await rm(profile, { recursive: true, force: true }).catch(() => {});
 
 if (failures) console.log(`\n${relayLog.trim()}`);
