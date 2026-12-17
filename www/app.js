@@ -71,6 +71,7 @@ const STATE_LABEL = {
   kex: "key exchange",
   service: "userauth",
   auth: "userauth",
+  opening: "opening the channel",
   open: "open",
   closed: "closed",
 };
@@ -86,6 +87,15 @@ function explain(reason) {
   }
   if (/authentication failed/i.test(reason)) {
     return "Authentication failed. This server may want a public key rather than a password.";
+  }
+  // The client refuses a message that arrives before the phase it belongs to.
+  // That is a server that is not speaking SSH, or one trying to make the client
+  // authenticate with no keys agreed — either way the client stopped first.
+  if (/not legal|before the keys|unencrypted|before any key exchange/i.test(reason)) {
+    return "The server sent an SSH message before the phase it belongs to, so the client refused it rather than carry on over a channel with no keys. Nothing was sent.";
+  }
+  if (/packet length overflowed/i.test(reason)) {
+    return "The server sent a frame whose length field is impossible, so the client stopped rather than guess at what it meant.";
   }
   return null;
 }
@@ -249,25 +259,40 @@ async function start() {
     ui.elapsed.textContent = `${((Date.now() - started) / 1000).toFixed(1)}s`;
   }, 100);
 
+  // Non-null once the page has said why the session ended, so the reason is
+  // written once whoever notices first: the client, the stream, or a trap.
+  let reported = null;
+
   const pump = () => {
-    const out = ssh.take_out();
-    if (out.length) {
-      up += out.length;
-      ui.bytesUp.textContent = formatBytes(up);
-      stream.send(out);
-    }
-    const screen = ssh.take_screen();
-    if (screen.length) {
-      down += screen.length;
-      ui.bytesDown.textContent = formatBytes(down);
-      term.write(screen);
-    }
-    const state = ssh.state();
-    setStatus(STATE_LABEL[state] ?? state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
-    const fingerprint = ssh.fingerprint();
-    if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
-      ui.fingerprint.textContent = fingerprint;
-      ui.fingerprint.title = "trust on first use — compare this against the server's key";
+    if (reported !== null) return;
+    try {
+      const out = ssh.take_out();
+      if (out.length) {
+        up += out.length;
+        ui.bytesUp.textContent = formatBytes(up);
+        stream.send(out);
+      }
+      const screen = ssh.take_screen();
+      if (screen.length) {
+        down += screen.length;
+        ui.bytesDown.textContent = formatBytes(down);
+        term.write(screen);
+      }
+      const state = ssh.state();
+      setStatus(STATE_LABEL[state] ?? state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
+      const fingerprint = ssh.fingerprint();
+      if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
+        ui.fingerprint.textContent = fingerprint;
+        ui.fingerprint.title = "trust on first use — compare this against the server's key";
+      }
+      // The client closes itself when the server breaks the protocol. Saying so
+      // where the user is looking is the whole point: a session the page calls
+      // open while nothing below it is authenticated is the failure to avoid.
+      if (state === "closed") close(ssh.close_reason());
+    } catch (error) {
+      // A trap in the WASM module leaves every later call throwing. Without
+      // this the terminal freezes and the status keeps its last reading.
+      refuse(`the client stopped: ${error?.message ?? error}`);
     }
   };
 
@@ -280,18 +305,42 @@ async function start() {
     live = null;
   };
 
+  /** One reason, once, in the terminal and in the note under it. */
+  const refuse = (reason) => {
+    if (reported !== null) return;
+    reported = reason;
+    term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+    stop(reason, "closed");
+    setNote(explain(reason));
+  };
+
+  /** The session ended: with a reason when there is one, quietly otherwise. */
+  const close = (reason) => {
+    if (reported !== null) return;
+    if (reason) {
+      refuse(reason);
+      return;
+    }
+    reported = "";
+    stop("closed", "closed");
+  };
+
   stream.ondata = (bytes) => {
+    if (reported !== null) {
+      stream.close();
+      return;
+    }
     ssh.feed(bytes);
     pump();
   };
   stream.onclose = () => {
     pump();
-    const reason = ssh.close_reason();
-    if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
-    stop(reason ?? "closed", "closed");
-    setNote(explain(reason));
+    close(ssh.close_reason());
   };
   stream.onerror = (code, reason) => {
+    // A reset that follows a refusal the page already explained is the transport
+    // reacting to it, not the reason the session ended.
+    if (reported !== null) return;
     term.write(`\r\n\x1b[38;5;209mrelay reset ${code}: ${reason}\x1b[0m\r\n`);
     stop(`relay reset ${code}`, "closed");
     setNote(explain(reason));

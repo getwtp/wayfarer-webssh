@@ -8,6 +8,7 @@
     "dev": "node build.mjs && node local/dev.js",
     "deploy": "node build.mjs && wrangler deploy",
     "test": "node test/interop.mjs && node test/e2e.mjs",
+    "test:hostile": "node test/hostile.mjs",
     "test:public": "node test/public.mjs",
     "test:wasm": "node test/wasm-build.mjs"
   },

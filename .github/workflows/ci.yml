@@ -60,6 +60,7 @@ jobs:
       - run: node test/interop.mjs
       - run: node test/e2e.mjs
       - run: node test/browser.mjs
+      - run: node test/hostile.mjs
 
   deploy:
     needs: [rust, stack]

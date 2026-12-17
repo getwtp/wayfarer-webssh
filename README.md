@@ -122,18 +122,25 @@ than a bad deploy.
 ## Test it
 
 ```sh
-cd rust && cargo test && cargo clippy --all-targets   # 18 unit tests
+cd rust && cargo test && cargo clippy --all-targets   # 22 unit, 10 phase-order
+cd rust && cargo test --target i686-unknown-linux-gnu # the same, where usize is 32 bits
 node test/interop.mjs     # the client against libssh2, natively
 node test/e2e.mjs         # WASM client -> WTP -> relay -> TCP -> libssh2
 node test/browser.mjs     # headless Chrome: the page, the handshake, typing
+node test/hostile.mjs     # the shipped WASM against a server with no keys
 ```
 
 `interop` proves the wire. `e2e` proves the stack with the DOM removed.
 `browser` proves the thing a person actually does — it fills the form, waits for
-the prompt, types, and reads the echo back off the xterm screen.
+the prompt, types, and reads the echo back off the xterm screen — and then points
+the same page at a server that never exchanges keys, which must be refused with
+the reason on the screen.
 
 The server in all three is libssh2 (through `ssh2`), not our code, so agreement
-means agreement on the wire.
+means agreement on the wire. `hostile` is the other half: `rust/tests/
+handshake_order.rs` sends messages in the wrong phase through the public API, and
+`hostile` does it against the release WASM the page loads, where `usize` is 32
+bits wide and a panic is a trap.
 
 `node test/public.mjs` is the same walk against a server nobody here controls.
 It defaults to `test.rebex.net` (user `demo`, password `password`), which exists
