@@ -515,6 +515,58 @@ async function throughAResume(cdp) {
   }
 }
 
+/**
+ * A server that never does a key exchange, and the control the phase guards
+ * closed: it answers the client's version with its own, then `NEWKEYS`,
+ * `SERVICE_ACCEPT` and a `USERAUTH_FAILURE` that offers `password` — all of it
+ * in the clear. A client that believes it sends `password | len | <password>`
+ * with no cipher and no MAC; the page must refuse instead, and the password must
+ * never reach this socket.
+ */
+function startPlaintextServer() {
+  /** One unencrypted SSH binary packet: length, padding length, payload, padding. */
+  const packet = (payload) => {
+    const padding = 4;
+    const out = Buffer.alloc(5 + payload.length + padding);
+    out.writeUInt32BE(1 + payload.length + padding, 0);
+    out[4] = padding;
+    Buffer.from(payload).copy(out, 5);
+    out.fill(0xa5, 5 + payload.length);
+    return out;
+  };
+  const text = (value) => {
+    const bytes = Buffer.from(value, "utf8");
+    const out = Buffer.alloc(4 + bytes.length);
+    out.writeUInt32BE(bytes.length, 0);
+    bytes.copy(out, 4);
+    return out;
+  };
+  const script = Buffer.concat([
+    packet([21]), // NEWKEYS
+    packet(Buffer.concat([Buffer.from([6]), text("ssh-userauth")])), // SERVICE_ACCEPT
+    packet(Buffer.concat([Buffer.from([51]), text("password"), Buffer.from([0])])), // USERAUTH_FAILURE
+  ]);
+
+  const received = [];
+  const server = net.createServer((socket) => {
+    let sent = false;
+    socket.on("error", () => {});
+    socket.write("SSH-2.0-NoKeyExchange\r\n");
+    socket.on("data", (chunk) => {
+      received.push(chunk);
+      if (sent) return;
+      sent = true;
+      socket.write(script);
+    });
+  });
+  return {
+    server,
+    listen: () => listen(server),
+    received: () => Buffer.concat(received),
+    close: () => server.close(),
+  };
+}
+
 /** The negative control: a relay that never offers `stream-resume`. */
 async function throughADowngrade(cdp) {
   const relay = await startRelay(["--stream-resume=off"]);
@@ -558,6 +610,58 @@ async function throughADowngrade(cdp) {
     return { outcome };
   } finally {
     dev.child.kill();
+    link.close();
+    relay.stop();
+  }
+}
+
+/**
+ * The control for the layer below: a server that never performs a key exchange.
+ * Before the phase guards, this socket was answered with the password in the
+ * clear and the page showed the session open while the fingerprint panel still
+ * read `not seen yet`.
+ */
+async function throughAPlaintextServer(cdp) {
+  const relay = await startRelay([]);
+  const link = await startLink(relay.port);
+  const plain = startPlaintextServer();
+  const plainPort = await plain.listen();
+  const dev = await openPage(cdp, link.url, { host: "127.0.0.1", port: plainPort });
+  try {
+    await until(
+      cdp,
+      "(!!window.__session?.failure) || document.getElementById('status').dataset.state === 'closed'",
+      15_000,
+      "the page to refuse a server that never did a key exchange",
+    );
+
+    const status = await evaluate(cdp, "document.getElementById('status').textContent");
+    check("the page never calls a session with no key exchange open", status !== "open", `status: ${JSON.stringify(status)}`);
+
+    const failure = JSON.parse(await evaluate(cdp, "JSON.stringify(window.__session?.failure ?? null)"));
+    check(
+      "the refusal names the step it refused",
+      !!failure && /NEWKEYS|key exchange|phase/i.test(failure.message),
+      `failure: ${JSON.stringify(failure)}`,
+    );
+
+    const fingerprint = await evaluate(cdp, "document.getElementById('fingerprint').textContent");
+    check("no host key was ever shown", fingerprint === "not seen yet", `fingerprint: ${JSON.stringify(fingerprint)}`);
+
+    // The defect itself, as bytes: the password must not be on this socket.
+    const wrote = plain.received();
+    check(
+      "the password never reached the server",
+      !wrote.includes(Buffer.from(FORM_PASSWORD)),
+      `${wrote.length} bytes reached the stub and the password is in them`,
+    );
+
+    const screen = await readScreen(cdp);
+    check("the terminal says why", /key exchange|NEWKEYS|closed|refus/i.test(screen) || /key exchange|NEWKEYS|refus/i.test(failure?.message ?? ""), JSON.stringify(screen.slice(-160)));
+    return { status, failure };
+  } finally {
+    dev.child.kill();
+    plain.close();
     link.close();
     relay.stop();
   }
@@ -642,6 +746,7 @@ try {
   const cases = [
     ["gate", () => throughAResume(cdp)],
     ["downgrade", () => throughADowngrade(cdp)],
+    ["plaintext", () => throughAPlaintextServer(cdp)],
     ["hostile", () => throughAHostileHello(cdp)],
   ];
   const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length);

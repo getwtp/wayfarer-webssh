@@ -366,6 +366,10 @@ async function start() {
   const refuse = (reason) => {
     if (reported !== null) return;
     reported = reason;
+    // Kept even when the SSH client is the one that refused: the record a test
+    // reads says which step ended the session, and for a message arriving in the
+    // wrong phase that step is the client's own.
+    if (state.failure === null) failed(client?.phase ?? "session", reason);
     term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
     stop(reason, "closed");
     setNote(explain(reason));
@@ -388,6 +392,69 @@ async function start() {
     const message = String(error?.message ?? error);
     failed(phase, error);
     refuse(message);
+  };
+
+  /**
+   * The carrier under the tab is gone. The host attaches a new one with the
+   * session's token and the core sends `RESUME`; nothing in the SSH client is
+   * involved, and nothing on the page asks for a credential again.
+   */
+  let recovering = null;
+  const recover = () => {
+    if (recovering) return recovering;
+    const at = performance.now();
+    setStatus("carrier lost — reattaching", "working");
+    state.carrierLostAt = Date.now();
+    recovering = (async () => {
+      try {
+        const carrier = await client.reattach({ resume: true });
+        // §7.1: nothing is opened on it before `RESUMED`, and the page says so
+        // rather than showing a stream it cannot use yet.
+        setStatus("waiting for RESUMED", "working");
+        for (let i = 0; i < 2000 && client.awaitingResumed(carrier); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        const answer = client.resumed.get(carrier);
+        const entry = answer?.streams.find((s) => s.stream === stream);
+        // §7.4: a stream the relay did not retain is one it no longer has, and
+        // saying nothing about it is the whole message. So a carrier that came
+        // back without this stream in its `RESUMED` is not a resume, and the
+        // page names that instead of writing terminal text into a dead stream.
+        if (!entry) {
+          const why = answer
+            ? "the relay's RESUMED did not name this session's stream — nothing was retained for it"
+            : "the relay answered no RESUMED for this session";
+          const lost = new Error(why);
+          lost.phase = "resume";
+          throw lost;
+        }
+        const ms = Math.round(performance.now() - at);
+        state.carrier = carrier;
+        state.resume = { carrier, ms, streams: answer.streams, entry };
+        ui.carrier.textContent = `carrier ${carrier} · resumed in ${ms} ms`;
+        ui.resumed.textContent =
+          `at ${entry.sent} B sent · ${entry.recv} B received` +
+          (entry.finSent ? " · FIN" : "") +
+          (entry.reset ? ` · reset ${entry.code}` : "");
+        term.write(
+          `\r\n\x1b[2m[carrier ${carrier} resumed at byte ${entry.sent}` +
+            ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
+          // Captured with the write, because the base64 that follows scrolls
+          // this line out of a 5,000-line buffer in well under a second. What
+          // is in the buffer here — the prompt from before the seam and the
+          // resumed offset together — is the one-terminal claim, as rendered.
+          () => {
+            state.seam = { carrier, sent: entry.sent, text: bufferText() };
+          },
+        );
+        pump();
+      } catch (error) {
+        sessionFailed(error?.phase ?? "reattach", error);
+      } finally {
+        recovering = null;
+      }
+    })();
+    return recovering;
   };
 
   // The bytes the shell produces, read off the stream until it ends. A resume
