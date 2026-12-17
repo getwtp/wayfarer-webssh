@@ -122,7 +122,7 @@ than a bad deploy.
 ## Test it
 
 ```sh
-cd rust && cargo test && cargo clippy --all-targets   # 22 unit, 10 phase-order
+cd rust && cargo test && cargo clippy --all-targets   # 22 unit, 10 phase-order, 6 rekey
 cd rust && cargo test --target i686-unknown-linux-gnu # the same, where usize is 32 bits
 node test/interop.mjs     # the client against libssh2, natively
 node test/e2e.mjs         # WASM client -> WTP -> relay -> TCP -> libssh2
@@ -141,6 +141,11 @@ means agreement on the wire. `hostile` is the other half: `rust/tests/
 handshake_order.rs` sends messages in the wrong phase through the public API, and
 `hostile` does it against the release WASM the page loads, where `usize` is 32
 bits wide and a panic is a trap.
+
+`rust/tests/rekey.rs` is the server side of a second key exchange: it generates a
+host key, signs the exchange hash, derives and switches keys the way a server
+does, and then checks that the channel, its window and the user's keystrokes come
+back from a rekey — which OpenSSH triggers after 1 GiB or an hour.
 
 `node test/public.mjs` is the same walk against a server nobody here controls.
 It defaults to `test.rebex.net` (user `demo`, password `password`), which exists

@@ -63,6 +63,10 @@ pub enum State {
     Opening,
     /// Channel open, bytes flowing.
     Open,
+    /// A key exchange is running inside an established session. The old keys
+    /// stay live until both `NEWKEYS` have crossed, so everything this phase
+    /// was entered from is still true; `rekey_to` remembers which one it was.
+    Rekey,
     Closed,
 }
 
@@ -76,6 +80,7 @@ impl State {
             State::Auth => "auth",
             State::Opening => "opening",
             State::Open => "open",
+            State::Rekey => "rekey",
             State::Closed => "closed",
         }
     }
@@ -89,6 +94,7 @@ impl State {
             State::Auth => "userauth",
             State::Opening => "the channel open",
             State::Open => "an open channel",
+            State::Rekey => "a key exchange",
             State::Closed => "a closed session",
         }
     }
@@ -98,7 +104,7 @@ impl State {
     fn requires_keys(self) -> bool {
         matches!(
             self,
-            State::Service | State::Auth | State::Opening | State::Open
+            State::Service | State::Auth | State::Opening | State::Open | State::Rekey
         )
     }
 }
@@ -132,6 +138,12 @@ pub struct Session {
     host_key: Option<HostKey>,
     pending_tx: Option<Keys>,
     pending_rx: Option<Keys>,
+    /// The first exchange's hash. RFC 4253 §7.2 fixes it as the session id for
+    /// the connection's life, so a rekey derives from this and from nothing
+    /// later.
+    session_id: Option<Vec<u8>>,
+    /// The phase a rekey returns to.
+    rekey_to: Option<State>,
 
     local_channel: u32,
     remote_channel: u32,
@@ -178,6 +190,9 @@ const fn rule(
     }
 }
 
+/// Any phase after the banner: what a transport message may arrive in, and what
+/// a KEXINIT may arrive in, since a rekey is legal from every phase the keys are
+/// up in.
 const ANY_PHASE: &[State] = &[
     State::Kex,
     State::Service,
@@ -185,7 +200,7 @@ const ANY_PHASE: &[State] = &[
     State::Opening,
     State::Open,
 ];
-const IN_KEX: &[State] = &[State::Kex];
+const IN_KEX_OR_REKEY: &[State] = &[State::Kex, State::Rekey];
 const IN_SERVICE: &[State] = &[State::Service];
 const IN_AUTH: &[State] = &[State::Auth];
 const IN_SERVICE_OR_AUTH: &[State] = &[State::Service, State::Auth];
@@ -202,12 +217,17 @@ fn rule_for(kind: u8) -> Option<Rule> {
         MSG_DEBUG => rule("DEBUG", ANY_PHASE, false, Session::discard),
         MSG_UNIMPLEMENTED => rule("UNIMPLEMENTED", ANY_PHASE, false, Session::discard),
 
-        // Below the keys, plaintext by definition. A KEXINIT in any later phase
-        // is a rekey, which this client does not implement and says so rather
-        // than stalling on.
-        MSG_KEXINIT => rule("KEXINIT", IN_KEX, false, Session::on_kexinit),
-        MSG_KEX_ECDH_REPLY => rule("KEX_ECDH_REPLY", IN_KEX, false, Session::on_kex_reply),
-        MSG_NEWKEYS => rule("NEWKEYS", IN_KEX, false, Session::on_newkeys),
+        // Below the keys, plaintext by definition at the first exchange. A
+        // KEXINIT in any later phase starts a rekey, which RFC 4253 §9 allows
+        // from any phase the keys are up in.
+        MSG_KEXINIT => rule("KEXINIT", ANY_PHASE, false, Session::on_kexinit),
+        MSG_KEX_ECDH_REPLY => rule(
+            "KEX_ECDH_REPLY",
+            IN_KEX_OR_REKEY,
+            false,
+            Session::on_kex_reply,
+        ),
+        MSG_NEWKEYS => rule("NEWKEYS", IN_KEX_OR_REKEY, false, Session::on_newkeys),
 
         // Above the keys, sealed by definition: these carry, or lead to, a
         // credential.
@@ -297,6 +317,8 @@ impl Session {
             host_key: None,
             pending_tx: None,
             pending_rx: None,
+            session_id: None,
+            rekey_to: None,
             local_channel: 0,
             remote_channel: 0,
             remote_window: 0,
@@ -354,9 +376,12 @@ impl Session {
         std::mem::take(&mut self.out)
     }
 
-    /// Keys the user typed.
+    /// Keys the user typed. Held rather than dropped while a rekey is running,
+    /// because the channel is still there and comes back when it finishes.
     pub fn user_input(&mut self, bytes: &[u8]) {
-        if self.state != State::Open {
+        let keeps_a_channel = self.state == State::Open
+            || (self.state == State::Rekey && self.rekey_to == Some(State::Open));
+        if !keeps_a_channel {
             return;
         }
         self.stdin.extend_from_slice(bytes);
@@ -389,6 +414,30 @@ impl Session {
             self.close_reason = Some(reason.to_string());
         }
         self.state = State::Closed;
+    }
+
+    /// The phase a message is dispatched against.
+    ///
+    /// A rekey is an interlude inside the phase it was started from: the old
+    /// keys are live until `NEWKEYS`, so packets the server sent before it saw
+    /// our `KEXINIT` are still arriving and must be read as what they are. The
+    /// three exchange messages are the exception — they belong to the exchange
+    /// itself, and a `KEXINIT` arriving inside one is refused by the table.
+    fn dispatching_phase(&self, kind: u8) -> State {
+        match self.state {
+            State::Rekey if matches!(kind, MSG_KEXINIT | MSG_KEX_ECDH_REPLY | MSG_NEWKEYS) => {
+                State::Rekey
+            }
+            State::Rekey => self.rekey_to.unwrap_or(State::Open),
+            phase => phase,
+        }
+    }
+
+    /// Whether a reply may go out now. RFC 4253 §7.1 allows no traffic between
+    /// `KEXINIT` and `NEWKEYS` other than the exchange itself, so answers to
+    /// channel traffic wait for the exchange to finish.
+    fn can_send(&self) -> bool {
+        self.state != State::Rekey
     }
 
     /// The only place a phase changes.
@@ -487,7 +536,7 @@ impl Session {
         let Some(rule) = rule_for(payload[0]) else {
             return Ok(());
         };
-        if !rule.phases.contains(&self.state) {
+        if !rule.phases.contains(&self.dispatching_phase(payload[0])) {
             return Err(format!(
                 "{} arrived in {}, where it is not legal",
                 rule.name,
@@ -527,6 +576,18 @@ impl Session {
                 negotiated.host_key
             ));
         }
+        if self.state != State::Kex {
+            // A rekey. The session stays in the phase it was in while the
+            // exchange runs, and the answer has to be a fresh KEXINIT of our
+            // own: the second exchange hash covers it, and a replay of the
+            // first one would let the two sides hash different messages.
+            let back = self.state;
+            self.rekey_to = Some(back);
+            self.enter(State::Rekey)?;
+            self.client_kexinit = kex::kexinit();
+            self.send(self.client_kexinit.clone());
+        }
+
         self.server_kexinit = Some(payload.to_vec());
         self.negotiated = Some(negotiated);
 
@@ -546,6 +607,11 @@ impl Session {
         let signature = r.string()?.to_vec();
 
         let host_key = HostKey::parse(host_blob).ok_or("host key is not ssh-ed25519")?;
+        if let Some(known) = &self.host_key {
+            if known.blob != host_blob {
+                return Err("the host key changed during a rekey".to_string());
+            }
+        }
         let ephemeral = self.ephemeral.as_ref().ok_or("reply before init")?;
         let shared = ephemeral
             .shared(&server_public)
@@ -576,7 +642,10 @@ impl Session {
             return Err("host key signature does not cover the exchange hash".to_string());
         }
 
-        let session_id = self.session_id(&h);
+        if self.session_id.is_none() {
+            self.session_id = Some(h.to_vec());
+        }
+        let session_id = self.session_id.clone().unwrap_or_default();
         let (c2s, s2c) = kex::derive_keys(&shared_mpint, &h, &session_id);
         self.pending_tx = Some(c2s);
         self.pending_rx = Some(s2c);
@@ -589,12 +658,6 @@ impl Session {
         Ok(())
     }
 
-    fn session_id(&self, h: &[u8; 32]) -> Vec<u8> {
-        // The first exchange hash is the session id and never changes, so a
-        // rekey later must reuse it.
-        h.to_vec()
-    }
-
     /// The server's NEWKEYS is only meaningful for an exchange that produced
     /// keys. Without one it is a peer asking to be trusted for free.
     fn on_newkeys(&mut self, _: &[u8]) -> Result<(), String> {
@@ -602,6 +665,17 @@ impl Session {
             return Err("NEWKEYS before any key exchange".to_string());
         };
         self.rx.activate(keys);
+
+        if self.state == State::Rekey {
+            let back = self.rekey_to.take().unwrap_or(State::Open);
+            self.enter(back)?;
+            // Nothing in flight was lost while the exchange held the wire: the
+            // channel, its window and what the user typed are all still here.
+            self.pump_send();
+            self.grant_window(true);
+            return Ok(());
+        }
+
         self.enter(State::Service)?;
         let mut w = Writer::with_type(MSG_SERVICE_REQUEST);
         w.text("ssh-userauth");
@@ -812,7 +886,7 @@ impl Session {
         if request == "exit-status" {
             self.exit_status = Some(r.u32().unwrap_or(0) as i32);
         }
-        if want_reply {
+        if want_reply && self.can_send() {
             let mut w = Writer::with_type(MSG_CHANNEL_FAILURE);
             w.u32(self.remote_channel);
             self.send(w.into_bytes());
@@ -833,6 +907,9 @@ impl Session {
     }
 
     fn pump_send(&mut self) {
+        if !self.can_send() {
+            return;
+        }
         while !self.stdin.is_empty() && self.remote_window > 0 {
             let take = self
                 .stdin
@@ -849,6 +926,9 @@ impl Session {
     }
 
     fn grant_window(&mut self, force: bool) {
+        if !self.can_send() {
+            return;
+        }
         if !force && self.local_consumed < LOCAL_WINDOW / 2 {
             return;
         }
