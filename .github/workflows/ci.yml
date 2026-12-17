@@ -36,6 +36,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -59,6 +63,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -86,6 +94,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
