@@ -184,7 +184,9 @@ async function target() {
     } catch {}
     await sleep(200);
   }
-  throw new Error("chrome never exposed a debugging target");
+  throw new Error(
+    `chrome never exposed a debugging target (${chromePath}): ${chrome.stderrText.trim().slice(-600) || "no stderr"}`,
+  );
 }
 
 async function session() {
@@ -220,19 +222,27 @@ async function session() {
 }
 
 function chromeLaunch() {
-  return spawn(
+  const child = spawn(
     chromePath,
     [
       "--headless=new",
       "--disable-gpu",
+      // A container's Chrome dies at startup without these two: no user
+      // namespaces to sandbox in, and 64 MiB of `/dev/shm`.
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
       "--no-first-run",
       "--no-default-browser-check",
       `--user-data-dir=${join(work, "profile")}`,
       `--remote-debugging-port=${CDP_PORT}`,
       "about:blank",
     ],
-    { stdio: "ignore" },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
+  // Chrome's own reason, kept for the one error that has no other witness.
+  child.stderrText = "";
+  child.stderr.on("data", (chunk) => (child.stderrText = (child.stderrText + chunk).slice(-2000)));
+  return child;
 }
 
 let failures = 0;
