@@ -177,8 +177,14 @@ function startDev(relay) {
 
 /* ----------------------------------------------------------------- chrome */
 
-async function target() {
-  for (let attempt = 0; attempt < 60; attempt++) {
+async function target(child) {
+  // A loaded runner can take most of a minute to bind the port; a Chrome that
+  // has already exited will never bind it, so that ends the wait at once.
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`chrome exited ${child.exitCode ?? child.signalCode}: ${child.stderrText.trim().slice(-600) || "no stderr"}`);
+    }
     try {
       const list = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`).then((r) => r.json());
       const page = list.find((entry) => entry.type === "page");
@@ -187,12 +193,12 @@ async function target() {
     await sleep(200);
   }
   throw new Error(
-    `chrome never exposed a debugging target (${chromePath}): ${chrome.stderrText.trim().slice(-600) || "no stderr"}`,
+    `chrome never exposed a debugging target (${chromePath}): ${child.stderrText.trim().slice(-600) || "no stderr"}`,
   );
 }
 
-async function session() {
-  const ws = new WebSocket(await target());
+async function session(child) {
+  const ws = new WebSocket(await target(child));
   const pending = new Map();
   let nextId = 1;
   await new Promise((resolve, reject) => {
@@ -736,11 +742,21 @@ async function throughAHostileHello(cdp) {
 
 /* ------------------------------------------------------------------- main */
 
-const chrome = chromeLaunch();
+// The launch is retried once: a browser that cannot start is infrastructure,
+// and the assertion that follows is never retried, because a race that is
+// retried becomes a pass.
+let chrome = chromeLaunch();
 let cdp;
 const started = Date.now();
 try {
-  cdp = await session();
+  try {
+    cdp = await session(chrome);
+  } catch (error) {
+    console.log(`resume: chrome did not start (${error.message}); trying once more`);
+    chrome.kill();
+    chrome = chromeLaunch();
+    cdp = await session(chrome);
+  }
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
 
