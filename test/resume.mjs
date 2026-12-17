@@ -58,10 +58,12 @@ const REATTACH_BUDGET_MS = 2000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// google-chrome before chromium: on a GitHub runner `/usr/bin/chromium` is a
+// snap wrapper that starts and then never opens its debugging port.
 const candidates = [
   process.env.CHROME,
-  "/usr/bin/chromium",
   "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
@@ -235,6 +237,7 @@ function chromeLaunch() {
       "--no-default-browser-check",
       `--user-data-dir=${join(work, "profile")}`,
       `--remote-debugging-port=${CDP_PORT}`,
+      "--remote-debugging-address=127.0.0.1",
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
