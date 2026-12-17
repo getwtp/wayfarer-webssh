@@ -375,3 +375,27 @@ fn the_message_numbers_under_test_are_the_ones_the_client_uses() {
         MSG_KEX_ECDH_REPLY,
     );
 }
+
+// ---------------------------------------------------------------------------
+// The framing below the handshake.
+// ---------------------------------------------------------------------------
+
+/// A packet length of `0xfffffffc` is four header bytes plus nothing, on a
+/// target where `usize` is 32 bits. The client has to close the session with the
+/// size error the 64-bit build gives, not trap: the page has no `try`/`catch`
+/// around `feed`, so a trap there freezes the terminal with the status still
+/// reading whatever it last read.
+#[test]
+fn a_length_that_would_wrap_closes_the_session_with_a_reason() {
+    let (mut s, _) = bannered(None);
+    let mut bytes = 0xffff_fffc_u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[0u8; 4]);
+    s.feed(&bytes);
+
+    assert_eq!(s.state(), State::Closed);
+    let reason = s.close_reason().unwrap_or_default();
+    assert!(
+        reason.contains("packet length overflowed"),
+        "the reason must be the size error the 64-bit build gives, got {reason:?}"
+    );
+}
