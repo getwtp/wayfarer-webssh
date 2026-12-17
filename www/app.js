@@ -72,6 +72,7 @@ const STATE_LABEL = {
   service: "userauth",
   auth: "userauth",
   opening: "opening the channel",
+  rekey: "rekeying",
   open: "open",
   closed: "closed",
 };
