@@ -39,6 +39,7 @@ import { fileURLToPath } from "node:url";
 
 import { WebSocketServer } from "ws";
 
+import { chromePath, openChrome } from "./chrome.mjs";
 import { PASSWORD, USER, startServer } from "./ssh-server.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -58,18 +59,6 @@ const REATTACH_BUDGET_MS = 2000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// google-chrome before chromium: on a GitHub runner `/usr/bin/chromium` is a
-// snap wrapper that starts and then never opens its debugging port.
-const candidates = [
-  process.env.CHROME,
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-].filter(Boolean);
-
-const chromePath = candidates.find((path) => existsSync(path));
 if (!chromePath) {
   console.log("resume: no Chrome or Chromium found; skipping (set CHROME=...)");
   process.exit(0);
@@ -177,28 +166,9 @@ function startDev(relay) {
 
 /* ----------------------------------------------------------------- chrome */
 
-async function target(child) {
-  // A loaded runner can take most of a minute to bind the port; a Chrome that
-  // has already exited will never bind it, so that ends the wait at once.
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`chrome exited ${child.exitCode ?? child.signalCode}: ${child.stderrText.trim().slice(-600) || "no stderr"}`);
-    }
-    try {
-      const list = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`).then((r) => r.json());
-      const page = list.find((entry) => entry.type === "page");
-      if (page) return page.webSocketDebuggerUrl;
-    } catch {}
-    await sleep(200);
-  }
-  throw new Error(
-    `chrome never exposed a debugging target (${chromePath}): ${child.stderrText.trim().slice(-600) || "no stderr"}`,
-  );
-}
 
-async function session(child) {
-  const ws = new WebSocket(await target(child));
+async function session(wsUrl) {
+  const ws = new WebSocket(wsUrl);
   const pending = new Map();
   let nextId = 1;
   await new Promise((resolve, reject) => {
@@ -229,30 +199,6 @@ async function session(child) {
   return { send, close: () => ws.close() };
 }
 
-function chromeLaunch() {
-  const child = spawn(
-    chromePath,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      // A container's Chrome dies at startup without these two: no user
-      // namespaces to sandbox in, and 64 MiB of `/dev/shm`.
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--no-first-run",
-      "--no-default-browser-check",
-      `--user-data-dir=${join(work, "profile")}`,
-      `--remote-debugging-port=${CDP_PORT}`,
-      "--remote-debugging-address=127.0.0.1",
-      "about:blank",
-    ],
-    { stdio: ["ignore", "ignore", "pipe"] },
-  );
-  // Chrome's own reason, kept for the one error that has no other witness.
-  child.stderrText = "";
-  child.stderr.on("data", (chunk) => (child.stderrText = (child.stderrText + chunk).slice(-2000)));
-  return child;
-}
 
 let failures = 0;
 const check = (name, ok, detail = "") => {
@@ -742,21 +688,13 @@ async function throughAHostileHello(cdp) {
 
 /* ------------------------------------------------------------------- main */
 
-// The launch is retried once: a browser that cannot start is infrastructure,
-// and the assertion that follows is never retried, because a race that is
-// retried becomes a pass.
-let chrome = chromeLaunch();
+// The launch is retried inside `openChrome`; nothing the browser is asked to
+// prove is retried, because a race that is retried becomes a pass.
+const { child: chrome, wsUrl } = await openChrome({ port: CDP_PORT, profile: join(work, "profile") });
 let cdp;
 const started = Date.now();
 try {
-  try {
-    cdp = await session(chrome);
-  } catch (error) {
-    console.log(`resume: chrome did not start (${error.message}); trying once more`);
-    chrome.kill();
-    chrome = chromeLaunch();
-    cdp = await session(chrome);
-  }
+  cdp = await session(wsUrl);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
 

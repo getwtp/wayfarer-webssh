@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { chromePath, openChrome, sleep } from "./chrome.mjs";
 import { PASSWORD, USER, startServer } from "./ssh-server.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -18,16 +19,6 @@ const HOSTILE_PORT = 2227;
 const DEV_PORT = 8094;
 const CDP_PORT = 9333;
 
-const candidates = [
-  process.env.CHROME,
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-].filter(Boolean);
-
-const chromePath = candidates.find((path) => existsSync(path));
 if (!chromePath) {
   console.log("browser: no Chrome or Edge found; skipping (set CHROME=...)");
   process.exit(0);
@@ -90,36 +81,10 @@ dev.stdout.on("data", (chunk) => (relayLog += chunk));
 dev.stderr.on("data", (chunk) => (relayLog += chunk));
 
 const profile = await mkdtemp(join(tmpdir(), "webssh-"));
-const chrome = spawn(
-  chromePath,
-  [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${CDP_PORT}`,
-    "about:blank",
-  ],
-  { stdio: "ignore" },
-);
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function target() {
-  for (let attempt = 0; attempt < 60; attempt++) {
-    try {
-      const list = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`).then((r) => r.json());
-      const page = list.find((entry) => entry.type === "page");
-      if (page) return page.webSocketDebuggerUrl;
-    } catch {}
-    await sleep(200);
-  }
-  throw new Error("chrome never exposed a debugging target");
-}
+const { child: chrome, wsUrl } = await openChrome({ port: CDP_PORT, profile });
 
 async function session() {
-  const ws = new WebSocket(await target());
+  const ws = new WebSocket(wsUrl);
   const pending = new Map();
   let nextId = 1;
   await new Promise((resolve, reject) => {
