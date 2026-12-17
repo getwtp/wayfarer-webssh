@@ -115,7 +115,12 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Everything the client has written since `from`, as hex and as text.
 fn describe(bytes: &[u8]) -> String {
-    format!("{} bytes, hex {}\n{}", bytes.len(), hex(bytes), String::from_utf8_lossy(bytes))
+    format!(
+        "{} bytes, hex {}\n{}",
+        bytes.len(),
+        hex(bytes),
+        String::from_utf8_lossy(bytes)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +154,11 @@ fn a_server_that_never_exchanges_keys_gets_no_password() {
             s.state()
         );
     }
-    assert_eq!(s.state(), State::Closed, "the session must not survive this");
+    assert_eq!(
+        s.state(),
+        State::Closed,
+        "the session must not survive this"
+    );
 
     // And it has to say why, at the first message that was too early.
     assert!(
@@ -165,7 +174,11 @@ fn newkeys_without_a_key_exchange_is_a_protocol_error() {
     let (mut s, _) = bannered(None);
     s.feed(&newkeys());
 
-    assert_eq!(s.state(), State::Closed, "NEWKEYS with no exchange is fatal");
+    assert_eq!(
+        s.state(),
+        State::Closed,
+        "NEWKEYS with no exchange is fatal"
+    );
     let reason = s.close_reason().unwrap_or_default();
     assert!(
         reason.contains("NEWKEYS"),
@@ -196,7 +209,11 @@ fn userauth_success_alone_does_not_run_the_command() {
             describe(&out)
         );
     }
-    assert_eq!(s.state(), State::Closed, "USERAUTH_SUCCESS with no auth is fatal");
+    assert_eq!(
+        s.state(),
+        State::Closed,
+        "USERAUTH_SUCCESS with no auth is fatal"
+    );
     let reason = s.close_reason().unwrap_or_default();
     assert!(
         reason.contains("USERAUTH_SUCCESS"),
@@ -293,8 +310,7 @@ fn no_message_advances_the_session_before_the_keys_do() {
         );
         if s.state() != State::Kex {
             assert!(
-                s.close_reason()
-                    .is_some_and(|reason| reason.contains(name)),
+                s.close_reason().is_some_and(|reason| reason.contains(name)),
                 "{name} was refused without naming itself: {:?}",
                 s.close_reason()
             );
@@ -345,7 +361,8 @@ fn the_message_numbers_under_test_are_the_ones_the_client_uses() {
     assert_eq!(s.state(), State::Kex);
     assert!(
         out.contains(&MSG_KEX_ECDH_INIT),
-        "the client answers a KEXINIT with {}", MSG_KEX_ECDH_INIT
+        "the client answers a KEXINIT with {}",
+        MSG_KEX_ECDH_INIT
     );
 
     // And the messages the guards refuse are the ones the client itself sends
