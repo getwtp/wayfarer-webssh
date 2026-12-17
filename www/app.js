@@ -6,7 +6,7 @@
 // reports what the transport is doing.
 
 import init, { WebSsh } from "./pkg/webssh.js";
-import { WtpClient } from "./shared/client.js";
+import { RelaySession } from "./shared/host/wtp.js";
 
 const encoder = new TextEncoder();
 
@@ -26,6 +26,8 @@ const ui = {
   bytesUp: document.getElementById("bytes-up"),
   bytesDown: document.getElementById("bytes-down"),
   elapsed: document.getElementById("elapsed"),
+  carrier: document.getElementById("stat-carrier"),
+  resumed: document.getElementById("stat-resumed"),
   note: document.getElementById("note"),
   presets: [...document.querySelectorAll(".preset")],
 };
@@ -127,6 +129,9 @@ for (const preset of ui.presets) {
   });
 }
 
+/** The module has run: the form's listener is attached, config is read. */
+window.__appReady = true;
+
 /* ------------------------------------------------------------- session */
 
 ui.form.addEventListener("submit", (event) => {
@@ -171,11 +176,37 @@ async function start() {
   ui.bytesDown.textContent = "0 B";
   ui.elapsed.textContent = "0.0s";
 
-  let client;
+  let client = new RelaySession(relayUrl, "./wtp.wasm", { resume: true });
   let stream;
+
+  /**
+   * What the page knows about the session, for the panels and for a test that
+   * reads it back. Created before the first carrier, so a session that never
+   * opens still leaves a record of why: a failure is a named phase whether it
+   * happened on the wire, at the attach, or before either.
+   */
+  const state = {
+    carrier: 0,
+    resume: null,
+    failure: null,
+    /** Chunks of terminal output, for the test that hashes what streamed. */
+    tap: null,
+  };
+  window.__session = state;
+  window.__setTap = (fn) => {
+    state.tap = fn;
+  };
+  const failed = (phase, error) => {
+    state.failure = { phase, message: String(error?.message ?? error) };
+  };
+
+  client.onphase = (phase) => {
+    if (phase === "carrier-lost") recover();
+  };
   try {
-    client = await WtpClient.connect(relayUrl);
+    await client.ready();
   } catch (error) {
+    failed(error?.phase ?? "handshake", error);
     setStatus("relay unreachable", "closed");
     setNote(explain(String(error?.message ?? error)) ?? String(error?.message ?? error));
     ui.go.disabled = false;
@@ -183,6 +214,9 @@ async function start() {
     document.querySelector(".actions").dataset.live = "false";
     return;
   }
+
+  ui.carrier.textContent = client.canResume() ? "carrier 0 · resumable" : "carrier 0 · no resumption";
+  ui.resumed.textContent = "none yet";
 
   setStatus("key exchange", "working");
   stream = client.open(host, port);
@@ -227,6 +261,18 @@ async function start() {
   term.loadAddon(fit);
   // Handy from the console, and it is what the browser test reads scrollback from.
   window.__term = term;
+  /** Everything the terminal holds, scrollback included. A resume writes one
+   * line into a buffer that a megabyte of base64 is about to scroll away, so
+   * the moment that line is drawn is the only moment a reader can see it beside
+   * the prompt from before the seam. */
+  const bufferText = () => {
+    let text = "";
+    for (let i = 0; i < term.buffer.active.length; i++) {
+      const line = term.buffer.active.getLine(i);
+      if (line) text += line.translateToString(true) + "\n";
+    }
+    return text;
+  };
   term.open(ui.terminal);
   // Cell height is only known after the renderer has drawn once, so the first
   // fit has to wait a frame; fonts landing later can change it again.
@@ -264,6 +310,11 @@ async function start() {
   // written once whoever notices first: the client, the stream, or a trap.
   let reported = null;
 
+  let writing = Promise.resolve();
+  const send = (bytes) => {
+    writing = writing.then(() => client.write(stream, bytes)).catch((error) => sessionFailed("write", error));
+  };
+
   const pump = () => {
     if (reported !== null) return;
     try {
@@ -271,16 +322,22 @@ async function start() {
       if (out.length) {
         up += out.length;
         ui.bytesUp.textContent = formatBytes(up);
-        stream.send(out);
+        send(out);
       }
       const screen = ssh.take_screen();
       if (screen.length) {
         down += screen.length;
         ui.bytesDown.textContent = formatBytes(down);
+        state.tap?.(screen);
         term.write(screen);
       }
-      const state = ssh.state();
-      setStatus(STATE_LABEL[state] ?? state, state === "open" ? "open" : state === "closed" ? "closed" : "working");
+      const phase = ssh.state();
+      // A carrier the host is reattaching under is the page's step, not the SSH
+      // client's: the client is exactly where it was, and saying "key exchange"
+      // over a live session would be a lie about what is happening.
+      if (client.phase !== "carrier-lost" && client.phase !== "attaching" && client.phase !== "awaiting-resumed") {
+        setStatus(STATE_LABEL[phase] ?? phase, phase === "open" ? "open" : phase === "closed" ? "closed" : "working");
+      }
       const fingerprint = ssh.fingerprint();
       if (fingerprint && ui.fingerprint.textContent === "not seen yet") {
         ui.fingerprint.textContent = fingerprint;
@@ -289,7 +346,7 @@ async function start() {
       // The client closes itself when the server breaks the protocol. Saying so
       // where the user is looking is the whole point: a session the page calls
       // open while nothing below it is authenticated is the failure to avoid.
-      if (state === "closed") close(ssh.close_reason());
+      if (phase === "closed") close(ssh.close_reason());
     } catch (error) {
       // A trap in the WASM module leaves every later call throwing. Without
       // this the terminal freezes and the status keeps its last reading.
@@ -297,9 +354,9 @@ async function start() {
     }
   };
 
-  const stop = (label, state) => {
+  const stop = (label, labelState) => {
     clearInterval(timer);
-    setStatus(label, state);
+    setStatus(label, labelState);
     ui.go.disabled = false;
     ui.disconnect.disabled = true;
     document.querySelector(".actions").dataset.live = "false";
@@ -310,6 +367,10 @@ async function start() {
   const refuse = (reason) => {
     if (reported !== null) return;
     reported = reason;
+    // Kept even when the SSH client is the one that refused: the record a test
+    // reads says which step ended the session, and for a message arriving in the
+    // wrong phase that step is the client's own.
+    if (state.failure === null) failed(client?.phase ?? "session", reason);
     term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
     stop(reason, "closed");
     setNote(explain(reason));
@@ -326,26 +387,123 @@ async function start() {
     stop("closed", "closed");
   };
 
-  stream.ondata = (bytes) => {
-    if (reported !== null) {
-      stream.close();
-      return;
+  /** A failure is a named phase, not a dead tab: the terminal keeps its text,
+   * and the record a test reads says which step failed. */
+  const sessionFailed = (phase, error) => {
+    const message = String(error?.message ?? error);
+    failed(phase, error);
+    refuse(message);
+  };
+
+  /**
+   * The carrier under the tab is gone. The host attaches a new one with the
+   * session's token and the core sends `RESUME`; nothing in the SSH client is
+   * involved, and nothing on the page asks for a credential again.
+   */
+  let recovering = null;
+  const recover = () => {
+    if (recovering) return recovering;
+    const at = performance.now();
+    setStatus("carrier lost — reattaching", "working");
+    state.carrierLostAt = Date.now();
+    recovering = (async () => {
+      try {
+        const carrier = await client.reattach({ resume: true });
+        // §7.1: nothing is opened on it before `RESUMED`, and the page says so
+        // rather than showing a stream it cannot use yet.
+        setStatus("waiting for RESUMED", "working");
+        for (let i = 0; i < 2000 && client.awaitingResumed(carrier); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        const answer = client.resumed.get(carrier);
+        const entry = answer?.streams.find((s) => s.stream === stream);
+        // §7.4: a stream the relay did not retain is one it no longer has, and
+        // saying nothing about it is the whole message. So a carrier that came
+        // back without this stream in its `RESUMED` is not a resume, and the
+        // page names that instead of writing terminal text into a dead stream.
+        if (!entry) {
+          const why = answer
+            ? "the relay's RESUMED did not name this session's stream — nothing was retained for it"
+            : "the relay answered no RESUMED for this session";
+          const lost = new Error(why);
+          lost.phase = "resume";
+          throw lost;
+        }
+        const ms = Math.round(performance.now() - at);
+        state.carrier = carrier;
+        state.resume = { carrier, ms, streams: answer.streams, entry };
+        ui.carrier.textContent = `carrier ${carrier} · resumed in ${ms} ms`;
+        ui.resumed.textContent =
+          `at ${entry.sent} B sent · ${entry.recv} B received` +
+          (entry.finSent ? " · FIN" : "") +
+          (entry.reset ? ` · reset ${entry.code}` : "");
+        term.write(
+          `\r\n\x1b[2m[carrier ${carrier} resumed at byte ${entry.sent}` +
+            ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
+          // Captured with the write, because the base64 that follows scrolls
+          // this line out of a 5,000-line buffer in well under a second. What
+          // is in the buffer here — the prompt from before the seam and the
+          // resumed offset together — is the one-terminal claim, as rendered.
+          () => {
+            state.seam = { carrier, sent: entry.sent, text: bufferText() };
+          },
+        );
+        pump();
+      } catch (error) {
+        sessionFailed(error?.phase ?? "reattach", error);
+      } finally {
+        recovering = null;
+      }
+    })();
+    return recovering;
+  };
+
+  // The bytes the shell produces, read off the stream until it ends. A resume
+  // moves the stream to a new carrier; this loop never notices, which is the
+  // point — the SSH client keeps its half of the session and the offsets are
+  // the core's to keep.
+  const reading = (async () => {
+    for (;;) {
+      let bytes;
+      try {
+        bytes = await client.read(stream);
+      } catch (error) {
+        if (client.closed) {
+          sessionFailed("wire", client.error ?? new Error("the session closed"));
+          return;
+        }
+        // The relay did not keep this stream: `RESUMED` did not name it, or the
+        // core closed it with a code. That is the session's end, said out loud.
+        if (client.closedStreams.has(stream)) {
+          sessionFailed("stream", client.streamError(stream));
+          return;
+        }
+        // A read that fails while a carrier is missing is a read that has to
+        // wait for the one that replaces it — not one to retry, which would spin
+        // this loop with nothing between the attempts.
+        if (client.phase === "carrier-lost" || client.phase === "attaching" || client.phase === "awaiting-resumed") {
+          try {
+            await recover();
+          } catch (failed) {
+            sessionFailed("reattach", failed);
+            return;
+          }
+          continue;
+        }
+        sessionFailed("read", error);
+        return;
+      }
+      if (bytes.length === 0) {
+        pump();
+        const reason = ssh.close_reason();
+        if (reason) term.write(`\r\n\x1b[38;5;209m${reason}\x1b[0m\r\n`);
+        stop(reason ?? "closed", "closed");
+        return;
+      }
+      ssh.feed(bytes);
+      pump();
     }
-    ssh.feed(bytes);
-    pump();
-  };
-  stream.onclose = () => {
-    pump();
-    close(ssh.close_reason());
-  };
-  stream.onerror = (code, reason) => {
-    // A reset that follows a refusal the page already explained is the transport
-    // reacting to it, not the reason the session ended.
-    if (reported !== null) return;
-    term.write(`\r\n\x1b[38;5;209mrelay reset ${code}: ${reason}\x1b[0m\r\n`);
-    stop(`relay reset ${code}`, "closed");
-    setNote(explain(reason));
-  };
+  })();
 
   term.onData((data) => {
     ssh.input(encoder.encode(data));
@@ -370,15 +528,11 @@ async function start() {
     close() {
       observer.disconnect();
       clearInterval(timer);
-      stream.onclose = null;
-      stream.onerror = null;
-      stream.close();
-      client.close();
+      state.tap = null;
+      client.closeStream(stream);
       term.write("\r\n\x1b[2m[session closed]\x1b[0m\r\n");
-      setStatus("closed", "closed");
-      ui.go.disabled = false;
-      ui.disconnect.disabled = true;
-      live = null;
+      stop("closed", "closed");
     },
+    reading,
   };
 }

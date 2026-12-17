@@ -20,7 +20,7 @@
           <span class="mark-name">wayfarer</span><span class="mark-tail">·webssh</span>
         </div>
         <div class="head-right">
-          <span class="badge" title="Wayfarer Transport Protocol, draft 01">WTP/1</span>
+          <span class="badge" title="Wayfarer Transport Protocol, draft 02">WTP/2</span>
           <span class="badge" title="SSH-2, curve25519, ed25519, aes128-ctr, hmac-sha2-256">SSH-2</span>
           <a class="ghost-link" href="https://github.com/sectersion/wayfarer-webssh" target="_blank" rel="noreferrer">source ↗</a>
         </div>
@@ -92,6 +92,14 @@
               <dd id="fingerprint" class="mono">not seen yet</dd>
             </div>
             <div>
+              <dt>carrier</dt>
+              <dd id="stat-carrier">—</dd>
+            </div>
+            <div>
+              <dt>resumed</dt>
+              <dd id="stat-resumed" class="mono">—</dd>
+            </div>
+            <div>
               <dt>xfer</dt>
               <dd><span id="bytes-up">0 B</span> ↑ · <span id="bytes-down">0 B</span> ↓ · <span id="elapsed">0.0s</span></dd>
             </div>
@@ -128,7 +136,7 @@
       </div>
 
       <footer class="foot">
-        <span>SSH-2 client in Rust → WASM · WTP draft 01 · relay as a Cloudflare Worker</span>
+        <span>SSH-2 client in Rust → WASM · WTP draft 02, resumable · relay is posthouse</span>
         <span class="foot-right"><a href="https://github.com/sectersion/wayfarer" target="_blank" rel="noreferrer">wayfarer</a> · <abbr title="trust on first use: the fingerprint is shown, not yet pinned">TOFU</abbr></span>
       </footer>
     </main>

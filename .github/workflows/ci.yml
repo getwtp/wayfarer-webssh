@@ -50,6 +50,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -61,6 +65,36 @@ jobs:
       - run: node test/e2e.mjs
       - run: node test/browser.mjs
       - run: node test/hostile.mjs
+
+  # The carrier-drop gate. It needs a relay that keeps a session, so posthouse is
+  # built from the tag the test names, and the wtp.wasm the page loads is the
+  # pinned release rather than a local copy.
+  resume:
+    name: resume — a carrier cut mid-session
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node fetch-wtp.mjs
+      - run: npm run build
+      - name: posthouse, from the pinned tag
+        run: |
+          git clone --depth 1 --branch v0.1.2 https://github.com/getwtp/posthouse.git "$RUNNER_TEMP/posthouse"
+          cargo build --release --manifest-path "$RUNNER_TEMP/posthouse/Cargo.toml"
+      - run: node test/resume.mjs
+        env:
+          POSTHOUSE: ${{ runner.temp }}/posthouse/target/release/posthouse
 
   deploy:
     needs: [rust, stack]
@@ -75,6 +109,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: an unpinned lookup sometimes resolves to 0.9.1, which
+          # refuses `--features` and fails `npm run build` on a busy runner.
+          version: v0.15.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22

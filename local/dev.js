@@ -12,7 +12,7 @@ import { connect } from "node:net";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 
 import { Relay } from "../worker/src/relay.js";
 
@@ -27,6 +27,10 @@ const flag = (name, fallback) => {
 
 const port = Number(flag("port", 8090));
 const ssh = flag("ssh", "127.0.0.1:2222");
+/** A relay that keeps a session: `--relay ws://127.0.0.1:8080/` proxies the
+ * page's carrier to it byte for byte, which is what posthouse is for. Without
+ * it the Worker's v1 relay runs here, and resumption is not offered. */
+const upstream = flag("relay", null);
 const allowPorts = flag("allow-ports", "22,2222")
   .split(",")
   .map(Number)
@@ -75,6 +79,10 @@ server.on("upgrade", (request, socket, head) => {
     socket.destroy();
     return;
   }
+  if (upstream) {
+    proxyUpgrade(request, socket, head, upstream);
+    return;
+  }
   sockets.handleUpgrade(request, socket, head, (ws) => {
     const session = new Relay({
       allowPorts,
@@ -103,6 +111,47 @@ server.on("upgrade", (request, socket, head) => {
     session.start();
   });
 });
+
+function proxyUpgrade(request, socket, head, target) {
+  // draft 02 §3.5.1: the WebSocket carrier is named, and posthouse refuses an
+  // upgrade that does not name it.
+  const relay = new WebSocket(target, "wayfarer-transport");
+  const early = [];
+  let ws = null;
+  const close = () => {
+    try {
+      ws?.close();
+    } catch {}
+    try {
+      relay.close();
+    } catch {}
+  };
+  relay.on("message", (data) => {
+    if (!ws) early.push(data);
+    else if (ws.readyState === WebSocket.OPEN) ws.send(data, { binary: true });
+  });
+  relay.on("error", () => {
+    socket.destroy();
+    close();
+  });
+  relay.on("close", close);
+  relay.on("unexpected-response", (_request, response) => {
+    console.error(`relay ${target} answered ${response.statusCode}`);
+    socket.destroy();
+  });
+  relay.on("open", () => {
+    sockets.handleUpgrade(request, socket, head, (client) => {
+      ws = client;
+      ws.on("message", (data) => {
+        if (relay.readyState === WebSocket.OPEN) relay.send(data, { binary: true });
+      });
+      ws.on("close", close);
+      ws.on("error", close);
+      for (const data of early) ws.send(data, { binary: true });
+      early.length = 0;
+    });
+  });
+}
 
 function nodeReadable(net) {
   return new ReadableStream({
