@@ -4,6 +4,12 @@
 //! pulls wire bytes out with `take_out`, and pulls terminal bytes out with
 //! `take_screen`. That is the shape a WASM module needs, and it is also the shape
 //! that makes the whole client testable against a real server in a unit test.
+//!
+//! Every message the client dispatches has a row in [`rule_for`] naming the
+//! phases it is legal in, and every phase change goes through [`Session::enter`],
+//! which refuses to reach the phases that hold a credential while either
+//! direction is still plaintext. Together they state the invariant a peer cannot
+//! break: **no entry to `Auth` or `Open` while either direction is unencrypted.**
 
 use crate::kex::{self, Ephemeral, ExchangeHash, HostKey, Negotiated};
 use crate::packet::{Direction, Keys};
@@ -26,6 +32,7 @@ const MSG_USERAUTH_BANNER: u8 = 53;
 const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
 const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
 const MSG_GLOBAL_REQUEST: u8 = 80;
+const MSG_REQUEST_FAILURE: u8 = 82;
 const MSG_CHANNEL_OPEN: u8 = 90;
 const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 const MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
@@ -52,9 +59,48 @@ pub enum State {
     Service,
     /// Offered credentials, waiting for the outcome.
     Auth,
+    /// Authenticated; the channel open is in flight.
+    Opening,
     /// Channel open, bytes flowing.
     Open,
     Closed,
+}
+
+impl State {
+    /// The identifier the JS face exposes, and the one the page's labels key on.
+    pub fn id(self) -> &'static str {
+        match self {
+            State::Banner => "banner",
+            State::Kex => "kex",
+            State::Service => "service",
+            State::Auth => "auth",
+            State::Opening => "opening",
+            State::Open => "open",
+            State::Closed => "closed",
+        }
+    }
+
+    /// The phase named in a refusal, so a user can read where a message landed.
+    fn phase(self) -> &'static str {
+        match self {
+            State::Banner => "the banner phase",
+            State::Kex => "the key exchange",
+            State::Service => "the userauth service request",
+            State::Auth => "userauth",
+            State::Opening => "the channel open",
+            State::Open => "an open channel",
+            State::Closed => "a closed session",
+        }
+    }
+
+    /// The phases in which the session holds or sends a credential. It may not
+    /// be in one of them while either direction is plaintext.
+    fn requires_keys(self) -> bool {
+        matches!(
+            self,
+            State::Service | State::Auth | State::Opening | State::Open
+        )
+    }
 }
 
 pub struct Config {
@@ -96,11 +142,141 @@ pub struct Session {
     stdin: Vec<u8>,
     exit_status: Option<i32>,
     close_reason: Option<String>,
-    authenticated: bool,
     tried_none: bool,
     tried_password: bool,
     tried_keyboard_interactive: bool,
     shell_sent: bool,
+}
+
+/// One row of the dispatch table: what a message is called in a refusal, the
+/// phases it may arrive in, whether it may arrive before the keys are up, and
+/// what to do with it.
+///
+/// A message that is not in this table has no phase and no handler, so it can
+/// only be ignored — which is what RFC 4253 §7.1 asks for a message number the
+/// peer does not implement, and which cannot move the session. A message added
+/// to this table cannot skip the phase check, because the check is the same
+/// lookup that finds its handler.
+struct Rule {
+    name: &'static str,
+    phases: &'static [State],
+    sealed: bool,
+    run: fn(&mut Session, &[u8]) -> Result<(), String>,
+}
+
+const fn rule(
+    name: &'static str,
+    phases: &'static [State],
+    sealed: bool,
+    run: fn(&mut Session, &[u8]) -> Result<(), String>,
+) -> Rule {
+    Rule {
+        name,
+        phases,
+        sealed,
+        run,
+    }
+}
+
+const ANY_PHASE: &[State] = &[
+    State::Kex,
+    State::Service,
+    State::Auth,
+    State::Opening,
+    State::Open,
+];
+const IN_KEX: &[State] = &[State::Kex];
+const IN_SERVICE: &[State] = &[State::Service];
+const IN_AUTH: &[State] = &[State::Auth];
+const IN_SERVICE_OR_AUTH: &[State] = &[State::Service, State::Auth];
+const IN_OPENING: &[State] = &[State::Opening];
+const IN_OPEN: &[State] = &[State::Open];
+const AFTER_AUTH: &[State] = &[State::Auth, State::Opening, State::Open];
+
+/// Where each message may be dispatched. `None` for a message number this client
+/// does not implement: it is ignored, and being ignored cannot advance anything.
+fn rule_for(kind: u8) -> Option<Rule> {
+    Some(match kind {
+        MSG_DISCONNECT => rule("DISCONNECT", ANY_PHASE, false, Session::on_disconnect),
+        MSG_IGNORE => rule("IGNORE", ANY_PHASE, false, Session::discard),
+        MSG_DEBUG => rule("DEBUG", ANY_PHASE, false, Session::discard),
+        MSG_UNIMPLEMENTED => rule("UNIMPLEMENTED", ANY_PHASE, false, Session::discard),
+
+        // Below the keys, plaintext by definition. A KEXINIT in any later phase
+        // is a rekey, which this client does not implement and says so rather
+        // than stalling on.
+        MSG_KEXINIT => rule("KEXINIT", IN_KEX, false, Session::on_kexinit),
+        MSG_KEX_ECDH_REPLY => rule("KEX_ECDH_REPLY", IN_KEX, false, Session::on_kex_reply),
+        MSG_NEWKEYS => rule("NEWKEYS", IN_KEX, false, Session::on_newkeys),
+
+        // Above the keys, sealed by definition: these carry, or lead to, a
+        // credential.
+        MSG_SERVICE_ACCEPT => rule(
+            "SERVICE_ACCEPT",
+            IN_SERVICE,
+            true,
+            Session::on_service_accept,
+        ),
+        MSG_USERAUTH_BANNER => rule(
+            "USERAUTH_BANNER",
+            IN_SERVICE_OR_AUTH,
+            true,
+            Session::on_auth_banner,
+        ),
+        MSG_USERAUTH_FAILURE => rule("USERAUTH_FAILURE", IN_AUTH, true, Session::on_auth_failure),
+        MSG_USERAUTH_SUCCESS => rule("USERAUTH_SUCCESS", IN_AUTH, true, Session::on_auth_success),
+        MSG_USERAUTH_INFO_REQUEST => rule(
+            "USERAUTH_INFO_REQUEST",
+            IN_AUTH,
+            true,
+            Session::on_info_request,
+        ),
+
+        MSG_GLOBAL_REQUEST => rule(
+            "GLOBAL_REQUEST",
+            AFTER_AUTH,
+            true,
+            Session::on_global_request,
+        ),
+
+        MSG_CHANNEL_OPEN_CONFIRMATION => rule(
+            "CHANNEL_OPEN_CONFIRMATION",
+            IN_OPENING,
+            true,
+            Session::on_open_confirmation,
+        ),
+        MSG_CHANNEL_OPEN_FAILURE => rule(
+            "CHANNEL_OPEN_FAILURE",
+            IN_OPENING,
+            true,
+            Session::on_open_failure,
+        ),
+        MSG_CHANNEL_WINDOW_ADJUST => rule(
+            "CHANNEL_WINDOW_ADJUST",
+            IN_OPEN,
+            true,
+            Session::on_window_adjust,
+        ),
+        MSG_CHANNEL_DATA => rule("CHANNEL_DATA", IN_OPEN, true, Session::on_channel_data),
+        MSG_CHANNEL_EXTENDED_DATA => rule(
+            "CHANNEL_EXTENDED_DATA",
+            IN_OPEN,
+            true,
+            Session::on_extended_data,
+        ),
+        MSG_CHANNEL_EOF => rule("CHANNEL_EOF", IN_OPEN, true, Session::on_channel_eof),
+        MSG_CHANNEL_CLOSE => rule("CHANNEL_CLOSE", IN_OPEN, true, Session::on_channel_close),
+        MSG_CHANNEL_REQUEST => rule(
+            "CHANNEL_REQUEST",
+            IN_OPEN,
+            true,
+            Session::on_channel_request,
+        ),
+        MSG_CHANNEL_SUCCESS => rule("CHANNEL_SUCCESS", IN_OPEN, true, Session::discard),
+        MSG_CHANNEL_FAILURE => rule("CHANNEL_FAILURE", IN_OPEN, true, Session::discard),
+
+        _ => return None,
+    })
 }
 
 impl Session {
@@ -129,7 +305,6 @@ impl Session {
             stdin: Vec::new(),
             exit_status: None,
             close_reason: None,
-            authenticated: false,
             tried_none: false,
             tried_password: false,
             tried_keyboard_interactive: false,
@@ -216,6 +391,31 @@ impl Session {
         self.state = State::Closed;
     }
 
+    /// The only place a phase changes.
+    ///
+    /// Reaching a phase that holds a credential requires both directions to be
+    /// encrypted, so a peer cannot talk the session into `Auth`, `Opening` or
+    /// `Open` while it is still speaking plaintext. A refusal names the
+    /// direction that is not sealed, so the reason says what went wrong.
+    fn enter(&mut self, next: State) -> Result<(), String> {
+        if next.requires_keys() && !(self.tx.encrypted() && self.rx.encrypted()) {
+            let mut plain = Vec::new();
+            if !self.tx.encrypted() {
+                plain.push("outgoing");
+            }
+            if !self.rx.encrypted() {
+                plain.push("incoming");
+            }
+            return Err(format!(
+                "refusing to enter {} with the {} direction unencrypted",
+                next.phase(),
+                plain.join(" and ")
+            ));
+        }
+        self.state = next;
+        Ok(())
+    }
+
     fn send(&mut self, payload: Vec<u8>) {
         let sealed = self.tx.seal(&payload);
         self.out.extend_from_slice(&sealed);
@@ -279,124 +479,39 @@ impl Session {
         true
     }
 
+    /// One message from the server: find its rule, refuse it out of phase, then
+    /// run it. The lookup and the phase check are the same step, so a message
+    /// with a handler always has a phase, and a message with no phase has no
+    /// handler.
     fn handle(&mut self, payload: &[u8]) -> Result<(), String> {
-        let kind = payload[0];
-        if kind == MSG_DISCONNECT {
-            let mut r = Reader::new(payload);
-            r.u8().ok();
-            let code = r.u32().unwrap_or(0);
-            let reason = r.text().unwrap_or_default();
-            self.close_reason = Some(format!("server disconnected ({code}): {reason}"));
-            self.state = State::Closed;
+        let Some(rule) = rule_for(payload[0]) else {
             return Ok(());
+        };
+        if !rule.phases.contains(&self.state) {
+            return Err(format!(
+                "{} arrived in {}, where it is not legal",
+                rule.name,
+                self.state.phase()
+            ));
         }
-        match kind {
-            MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED => Ok(()),
-            MSG_KEXINIT if self.state == State::Kex => self.on_kexinit(payload),
-            MSG_KEX_ECDH_REPLY if self.state == State::Kex => self.on_kex_reply(payload),
-            MSG_NEWKEYS => self.on_newkeys(),
-            MSG_SERVICE_ACCEPT if self.state == State::Service => {
-                self.state = State::Auth;
-                self.probe_authentication();
-                Ok(())
-            }
-            MSG_USERAUTH_BANNER => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                if let Ok(text) = r.text() {
-                    self.screen.extend_from_slice(text.as_bytes());
-                    self.screen.push(b'\r');
-                    self.screen.push(b'\n');
-                }
-                Ok(())
-            }
-            MSG_USERAUTH_SUCCESS => {
-                self.authenticated = true;
-                self.open_channel();
-                Ok(())
-            }
-            MSG_USERAUTH_FAILURE if self.state == State::Auth => self.on_auth_failure(payload),
-            MSG_USERAUTH_INFO_REQUEST if self.state == State::Auth => {
-                self.answer_keyboard_interactive(payload)
-            }
-            MSG_CHANNEL_OPEN_CONFIRMATION => self.on_open_confirmation(payload),
-            MSG_CHANNEL_OPEN_FAILURE => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.u32().ok();
-                let code = r.u32().unwrap_or(0);
-                let reason = r.text().unwrap_or_default();
-                Err(format!("channel refused ({code}): {reason}"))
-            }
-            MSG_CHANNEL_WINDOW_ADJUST => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.u32().ok();
-                let inc = r.u32()?;
-                self.remote_window = self.remote_window.saturating_add(inc);
-                self.pump_send();
-                Ok(())
-            }
-            MSG_CHANNEL_DATA => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.u32().ok();
-                let data = r.string()?;
-                self.screen.extend_from_slice(data);
-                self.local_consumed += data.len() as u32;
-                self.grant_window(false);
-                Ok(())
-            }
-            MSG_CHANNEL_EXTENDED_DATA => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.u32().ok();
-                r.u32().ok();
-                let data = r.string()?;
-                self.screen.extend_from_slice(data);
-                self.local_consumed += data.len() as u32;
-                self.grant_window(false);
-                Ok(())
-            }
-            MSG_CHANNEL_EOF => {
-                let mut w = Writer::with_type(MSG_CHANNEL_CLOSE);
-                w.u32(self.remote_channel);
-                self.send(w.into_bytes());
-                self.state = State::Closed;
-                Ok(())
-            }
-            MSG_CHANNEL_CLOSE => {
-                self.state = State::Closed;
-                Ok(())
-            }
-            MSG_CHANNEL_REQUEST => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.u32().ok();
-                let request = r.text()?;
-                let want_reply = r.bool()?;
-                if request == "exit-status" {
-                    self.exit_status = Some(r.u32().unwrap_or(0) as i32);
-                }
-                if want_reply {
-                    let mut w = Writer::with_type(MSG_CHANNEL_FAILURE);
-                    w.u32(self.remote_channel);
-                    self.send(w.into_bytes());
-                }
-                Ok(())
-            }
-            MSG_CHANNEL_SUCCESS | MSG_CHANNEL_FAILURE => Ok(()),
-            MSG_GLOBAL_REQUEST => {
-                let mut r = Reader::new(payload);
-                r.u8().ok();
-                r.text().ok();
-                if r.bool().unwrap_or(false) {
-                    self.send(Writer::with_type(82).into_bytes());
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        if rule.sealed && !self.rx.encrypted() {
+            return Err(format!("{} arrived before the keys were up", rule.name));
         }
+        (rule.run)(self, payload)
+    }
+
+    fn discard(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_disconnect(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        let code = r.u32().unwrap_or(0);
+        let reason = r.text().unwrap_or_default();
+        self.close_reason = Some(format!("server disconnected ({code}): {reason}"));
+        self.state = State::Closed;
+        Ok(())
     }
 
     fn on_kexinit(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -480,17 +595,23 @@ impl Session {
         h.to_vec()
     }
 
-    fn on_newkeys(&mut self) -> Result<(), String> {
-        if let Some(keys) = self.pending_rx.take() {
-            self.rx.activate(keys);
-        }
-        if self.authenticated {
-            return Ok(());
-        }
-        self.state = State::Service;
+    /// The server's NEWKEYS is only meaningful for an exchange that produced
+    /// keys. Without one it is a peer asking to be trusted for free.
+    fn on_newkeys(&mut self, _: &[u8]) -> Result<(), String> {
+        let Some(keys) = self.pending_rx.take() else {
+            return Err("NEWKEYS before any key exchange".to_string());
+        };
+        self.rx.activate(keys);
+        self.enter(State::Service)?;
         let mut w = Writer::with_type(MSG_SERVICE_REQUEST);
         w.text("ssh-userauth");
         self.send(w.into_bytes());
+        Ok(())
+    }
+
+    fn on_service_accept(&mut self, _: &[u8]) -> Result<(), String> {
+        self.enter(State::Auth)?;
+        self.probe_authentication();
         Ok(())
     }
 
@@ -512,6 +633,17 @@ impl Session {
             .bool(false)
             .text(&self.cfg.password);
         self.send(w.into_bytes());
+    }
+
+    fn on_auth_banner(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        if let Ok(text) = r.text() {
+            self.screen.extend_from_slice(text.as_bytes());
+            self.screen.push(b'\r');
+            self.screen.push(b'\n');
+        }
+        Ok(())
     }
 
     fn on_auth_failure(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -540,7 +672,13 @@ impl Session {
         ))
     }
 
-    fn answer_keyboard_interactive(&mut self, payload: &[u8]) -> Result<(), String> {
+    fn on_auth_success(&mut self, _: &[u8]) -> Result<(), String> {
+        self.enter(State::Opening)?;
+        self.open_channel();
+        Ok(())
+    }
+
+    fn on_info_request(&mut self, payload: &[u8]) -> Result<(), String> {
         let mut r = Reader::new(payload);
         r.u8().ok();
         let _name = r.text()?;
@@ -561,6 +699,16 @@ impl Session {
         Ok(())
     }
 
+    fn on_global_request(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.text().ok();
+        if r.bool().unwrap_or(false) {
+            self.send(Writer::with_type(MSG_REQUEST_FAILURE).into_bytes());
+        }
+        Ok(())
+    }
+
     fn open_channel(&mut self) {
         let mut w = Writer::with_type(MSG_CHANNEL_OPEN);
         w.text("session")
@@ -577,7 +725,7 @@ impl Session {
         self.remote_channel = r.u32()?;
         self.remote_window = r.u32()?;
         self.remote_max_packet = r.u32()?.max(1);
-        self.state = State::Open;
+        self.enter(State::Open)?;
 
         if self.cfg.command.is_none() {
             let term = self.cfg.term.clone();
@@ -596,6 +744,78 @@ impl Session {
                 });
             }
             None => self.send_channel_request("shell", true, |_| {}),
+        }
+        Ok(())
+    }
+
+    fn on_open_failure(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.u32().ok();
+        let code = r.u32().unwrap_or(0);
+        let reason = r.text().unwrap_or_default();
+        Err(format!("channel refused ({code}): {reason}"))
+    }
+
+    fn on_window_adjust(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.u32().ok();
+        let inc = r.u32()?;
+        self.remote_window = self.remote_window.saturating_add(inc);
+        self.pump_send();
+        Ok(())
+    }
+
+    fn on_channel_data(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.u32().ok();
+        let data = r.string()?;
+        self.screen.extend_from_slice(data);
+        self.local_consumed += data.len() as u32;
+        self.grant_window(false);
+        Ok(())
+    }
+
+    fn on_extended_data(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.u32().ok();
+        r.u32().ok();
+        let data = r.string()?;
+        self.screen.extend_from_slice(data);
+        self.local_consumed += data.len() as u32;
+        self.grant_window(false);
+        Ok(())
+    }
+
+    fn on_channel_eof(&mut self, _: &[u8]) -> Result<(), String> {
+        let mut w = Writer::with_type(MSG_CHANNEL_CLOSE);
+        w.u32(self.remote_channel);
+        self.send(w.into_bytes());
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    fn on_channel_close(&mut self, _: &[u8]) -> Result<(), String> {
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    fn on_channel_request(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut r = Reader::new(payload);
+        r.u8().ok();
+        r.u32().ok();
+        let request = r.text()?;
+        let want_reply = r.bool()?;
+        if request == "exit-status" {
+            self.exit_status = Some(r.u32().unwrap_or(0) as i32);
+        }
+        if want_reply {
+            let mut w = Writer::with_type(MSG_CHANNEL_FAILURE);
+            w.u32(self.remote_channel);
+            self.send(w.into_bytes());
         }
         Ok(())
     }
@@ -691,5 +911,26 @@ mod tests {
         assert_eq!(s.state(), State::Banner);
         s.feed(b"enSSH_9.6\r\n");
         assert_eq!(s.state(), State::Kex);
+    }
+
+    #[test]
+    fn entering_a_phase_that_holds_a_credential_needs_both_directions_sealed() {
+        let mut s = session();
+        for phase in [State::Service, State::Auth, State::Opening, State::Open] {
+            let refused = s.enter(phase).unwrap_err();
+            assert!(
+                refused.contains("unencrypted"),
+                "{phase:?} was entered without keys: {refused}"
+            );
+            assert_ne!(s.state(), phase);
+        }
+    }
+
+    #[test]
+    fn a_message_with_no_phase_has_no_handler() {
+        // 200 is not a number either side implements: RFC 4253 §7.1 says
+        // ignore it, and an ignored message cannot move the session.
+        assert!(rule_for(200).is_none());
+        assert!(rule_for(MSG_USERAUTH_SUCCESS).is_some());
     }
 }
