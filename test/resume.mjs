@@ -362,7 +362,10 @@ async function throughAResume(cdp) {
     // The scrollback the terminal holds before the seam. A megabyte of base64
     // pushes the first lines past its 5,000-line limit, so what these lines were
     // is read here and compared with the buffer after the resume.
-    const beforeSeam = REBEX ? "" : await readBuffer(cdp);
+    const beforeSeam = await readBuffer(cdp);
+    /** The last thing the terminal was showing before the seam: the prompt on
+     * the public server, the shell's own prompt locally. */
+    const lastSeamLine = (beforeSeam.split("\n").filter((line) => line.trim()).pop() ?? "").trim();
 
     // Everything the terminal is given, from now on, for the byte proof.
     await evaluate(
@@ -382,6 +385,7 @@ async function throughAResume(cdp) {
 
     let dropped = false;
     let before = 0;
+    let preDropTail = "";
     if (!REBEX) {
       // The drop lands while the command is streaming, and deep enough into it
       // that the seam has to move real bytes: the link goes away once a quarter
@@ -389,6 +393,9 @@ async function throughAResume(cdp) {
       await until(cdp, "window.__tapText.includes('__B64__')", DEADLINE_MS, "the base64 stream to start");
       await until(cdp, `window.__tapText.length > ${Math.floor(SIZE * 1.37 * 0.25)}`, DEADLINE_MS, "a quarter of the file to have streamed");
       before = await evaluate(cdp, "window.__tapText.length");
+      // The last thing the terminal was given before the carrier went away, so
+      // the buffer the page keeps at the seam can be shown to be the same one.
+      preDropTail = await evaluate(cdp, "window.__tapText.slice(-160)");
       link.drop();
       dropped = true;
     } else {
@@ -414,16 +421,32 @@ async function throughAResume(cdp) {
     );
     check("the recovery attached a new carrier through the link", resume.carrier > 0 && link.accepted >= 2, `carrier ${resume.carrier}, ${link.accepted} connections`);
 
-    // Read right after the seam: the buffer still holds the lines from before
-    // it, and 5,000 lines of scrollback do not survive a megabyte of base64, so
-    // this is the last moment the seam and its predecessor are both in view.
-    const scrollback = await readBuffer(cdp);
+    // Read at the seam, by the page: the line the resume wrote and the prompt
+    // the terminal already held, in the same buffer. 5,000 lines of scrollback do
+    // not survive a megabyte of base64, so this is the last moment the seam and
+    // its predecessor are both in view, and the page captures it as it draws.
+    const seam = await until(cdp, "window.__session?.seam ?? null", 5000, "the page to draw the resume line");
+    // Both halves, and neither by assertion of the page's own bookkeeping: the
+    // buffer before the stream began held the pre-seam prompt (`beforeSeam`),
+    // and the buffer the page held at the instant it drew the resume line still
+    // held the last bytes it had been showing when the carrier died. One
+    // terminal, across the seam. Whitespace is dropped on both sides because
+    // xterm wraps at 80 columns and the base64 is one long line.
+    const flat = (text) => (text ?? "").replace(/\s+/g, "");
     check(
-      "one terminal, one buffer: the prompt it had before the seam and the line it printed after",
-      /resumed at byte \d+/.test(scrollback) &&
-        beforeSeam.includes("above-the-seam") &&
-        /session-\d+\$/.test(beforeSeam),
-      `before: ${JSON.stringify(beforeSeam.slice(-120))} after: ${JSON.stringify(scrollback.slice(-160))}`,
+      "one terminal, one buffer: the bytes it was showing before the seam and the line it printed after",
+      !!seam &&
+        seam.sent === entry.sent &&
+        /resumed at byte \d+/.test(seam.text) &&
+        // Locally the buffer is a megabyte deep by the time the seam is drawn,
+        // so the evidence is the bytes it was showing when the carrier died;
+        // on the public leg the session is seconds old and the prompt itself is
+        // still in view beside the resume line.
+        (REBEX
+          ? flat(lastSeamLine).length > 3 && flat(seam.text).includes(flat(lastSeamLine))
+          : flat(preDropTail).length > 60 && flat(seam.text).includes(flat(preDropTail))) &&
+        (REBEX || (beforeSeam.includes("above-the-seam") && /session-\d+\$/.test(beforeSeam))),
+      `at the seam: ${JSON.stringify(seam && { sent: seam.sent, len: seam.text?.length, prompt: flat(seam.text).includes(flat(lastSeamLine)), tailMatch: flat(seam.text).includes(flat(preDropTail)), tail: seam.text?.slice(-120) })} before: ${JSON.stringify(beforeSeam.slice(-120))}`,
     );
 
     if (!REBEX) {
@@ -457,6 +480,15 @@ async function throughAResume(cdp) {
         !!entry && entry.sent > 0 && entry.sent >= before,
         `relay sent ${entry?.sent} B of stream, terminal had ${before} chars`,
       );
+    } else {
+      // The public server: the claim here is the interactive one, so the page
+      // has to answer a command typed after the seam. A fresh login would need
+      // the password again and would never have reached this prompt.
+      await typeText(cdp, "echo seam-ok\r");
+      await until(cdp, "(document.querySelector('.xterm-rows')?.innerText ?? '').includes('seam-ok')", 10_000, "the shell to answer after the seam");
+      check("the same shell answers after the seam", (await readScreen(cdp)).includes("seam-ok"));
+      const typed = await evaluate(cdp, "window.__tapText ?? ''");
+      check("no credential was asked for across the seam", !/password/i.test(typed), JSON.stringify(typed.slice(-120)));
     }
 
     return {

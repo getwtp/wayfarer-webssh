@@ -250,6 +250,18 @@ async function start() {
   term.loadAddon(fit);
   // Handy from the console, and it is what the browser test reads scrollback from.
   window.__term = term;
+  /** Everything the terminal holds, scrollback included. A resume writes one
+   * line into a buffer that a megabyte of base64 is about to scroll away, so
+   * the moment that line is drawn is the only moment a reader can see it beside
+   * the prompt from before the seam. */
+  const bufferText = () => {
+    let text = "";
+    for (let i = 0; i < term.buffer.active.length; i++) {
+      const line = term.buffer.active.getLine(i);
+      if (line) text += line.translateToString(true) + "\n";
+    }
+    return text;
+  };
   term.open(ui.terminal);
   // Cell height is only known after the renderer has drawn once, so the first
   // fit has to wait a frame; fonts landing later can change it again.
@@ -376,6 +388,13 @@ async function start() {
         term.write(
           `\r\n\x1b[2m[carrier ${carrier} resumed at byte ${entry.sent}` +
             ` — the relay answered RESUMED in ${ms} ms]\x1b[0m\r\n`,
+          // Captured with the write, because the base64 that follows scrolls
+          // this line out of a 5,000-line buffer in well under a second. What
+          // is in the buffer here — the prompt from before the seam and the
+          // resumed offset together — is the one-terminal claim, as rendered.
+          () => {
+            state.seam = { carrier, sent: entry.sent, text: bufferText() };
+          },
         );
         pump();
       } catch (error) {

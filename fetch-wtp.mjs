@@ -12,7 +12,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = process.env.WTP_VERSION ?? "v1.10.0";
+// The same pin getwtp/wayfarer's browser host loads, and v1.10.1 specifically:
+// it is the release that refuses a `HELLO` whose wrapped length runs past the
+// frame, which is the difference between the hostile-relay control answering a
+// code and the module trapping.
+const VERSION = process.env.WTP_VERSION ?? "v1.10.1";
 const OUT = path.join(HERE, "www", "wtp.wasm");
 const URL = `https://github.com/getwtp/translator/releases/download/${VERSION}/wtp.wasm`;
 
